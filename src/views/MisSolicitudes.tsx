@@ -25,7 +25,8 @@ import {
   ArrowLeft,
   Filter,
   Copy,
-  CheckCircle2
+  CheckCircle2,
+  Pencil
 } from "lucide-react";
 
 interface CartItem {
@@ -160,6 +161,14 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
   const [rejectReason, setRejectReason] = useState("");
   const [submittingAction, setSubmittingAction] = useState(false);
   const [pdfLoading, setPdfLoading] = useState(false);
+
+  // Admin Change Product Modal state
+  const [isChangeProductModalOpen, setIsChangeProductModalOpen] = useState(false);
+  const [editingDetailItem, setEditingDetailItem] = useState<any | null>(null);
+  const [changeProductNewId, setChangeProductNewId] = useState<number | "">("");
+  const [changeProductNewVariantId, setChangeProductNewVariantId] = useState<number | "">("");
+  const [changeProductReason, setChangeProductReason] = useState("");
+  const [loadingProductsForChange, setLoadingProductsForChange] = useState(false);
 
   // Incomplete delivery state
   const [deliveryQuantities, setDeliveryQuantities] = useState<Record<number, number>>({});
@@ -865,7 +874,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
           for (const det of reqDetails) {
             const edit = edits[det.id];
             const approvedQty = edit.cantidad_aprobada;
-            const reason = isLineAltered(det) ? edit.motivo_modificacion : null;
+            const reason = isLineAltered(det) ? edit.motivo_modificacion : (det.motivo_modificacion || null);
 
             const { error: detUpdErr } = await supabase
               .from("requerimiento_detalles")
@@ -972,6 +981,253 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
     } catch (err: any) {
       console.error("Error rejecting request:", err);
       alert("Error al procesar el rechazo: " + (err.message || err));
+    } finally {
+      setSubmittingAction(false);
+    }
+  };
+
+  const handleOpenChangeProductModal = async (det: any) => {
+    if (!selectedReq || role !== "admin") return;
+    if (!["Pendiente Aprobacion", "Aprobado", "Enviado"].includes(selectedReq.estado)) {
+      alert("Solo se puede cambiar el producto hasta el estado Enviado.");
+      return;
+    }
+
+    setEditingDetailItem(det);
+    setChangeProductNewId(det.producto_id || "");
+    setChangeProductNewVariantId(det.producto_talla_id || "");
+    setChangeProductReason("");
+    setIsChangeProductModalOpen(true);
+
+    if (productos.length === 0) {
+      setLoadingProductsForChange(true);
+      try {
+        const { data: prodData, error: prodErr } = await supabase
+          .from("productos")
+          .select(`
+            *,
+            producto_tallas (
+              id,
+              talla_id,
+              stock_actual,
+              tallas (id, valor)
+            ),
+            categorias_producto (nombre),
+            unidades_medida (id, codigo, nombre)
+          `)
+          .eq("activo", true)
+          .order("nombre");
+
+        if (prodErr) throw prodErr;
+        setProductos(prodData || []);
+      } catch (err: any) {
+        console.error("Error loading products for admin change:", err);
+        alert("No se pudo cargar el catálogo de productos: " + (err.message || err));
+      } finally {
+        setLoadingProductsForChange(false);
+      }
+    }
+  };
+
+  const handleChangeProductSelect = (val: string | number) => {
+    const pid = val === "" ? "" : Number(val);
+    setChangeProductNewId(pid);
+
+    if (!pid) {
+      setChangeProductNewVariantId("");
+      return;
+    }
+
+    const prod = productos.find(p => p.id === pid);
+    if (!prod || !prod.producto_tallas || prod.producto_tallas.length === 0) {
+      setChangeProductNewVariantId("");
+      return;
+    }
+
+    const prevTallaValor = editingDetailItem?.producto_tallas?.tallas?.valor;
+    if (prevTallaValor) {
+      const matched = prod.producto_tallas.find(
+        (pt: any) => pt.tallas?.valor?.toLowerCase() === prevTallaValor.toLowerCase()
+      );
+      if (matched) {
+        setChangeProductNewVariantId(matched.id);
+        return;
+      }
+    }
+
+    setChangeProductNewVariantId(prod.producto_tallas[0]?.id || "");
+  };
+
+  const handleSubmitChangeProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedReq || !editingDetailItem || !user || role !== "admin") return;
+
+    if (!["Pendiente Aprobacion", "Aprobado", "Enviado"].includes(selectedReq.estado)) {
+      alert("Este requerimiento ya no permite cambio de producto.");
+      return;
+    }
+
+    if (!changeProductNewId) {
+      alert("Por favor seleccione el nuevo producto.");
+      return;
+    }
+
+    const newProd = productos.find(p => p.id === Number(changeProductNewId));
+    if (!newProd) {
+      alert("Producto seleccionado no encontrado.");
+      return;
+    }
+
+    const hasVariants = newProd.es_uniforme || (newProd.producto_tallas && newProd.producto_tallas.length > 0);
+    if (hasVariants && !changeProductNewVariantId) {
+      alert("Por favor seleccione la talla / variante para el nuevo producto.");
+      return;
+    }
+
+    const newVariantId = hasVariants ? Number(changeProductNewVariantId) : null;
+    const oldProductId = editingDetailItem.producto_id;
+    const oldVariantId = editingDetailItem.producto_talla_id || null;
+
+    if (Number(changeProductNewId) === oldProductId && newVariantId === oldVariantId) {
+      alert("Debes seleccionar un producto o talla diferente al actual.");
+      return;
+    }
+
+    const cleanReason = changeProductReason.trim();
+    if (!cleanReason) {
+      alert("Por favor ingresa el motivo del cambio de producto.");
+      return;
+    }
+
+    setSubmittingAction(true);
+    try {
+      const stockAlreadyDeducted =
+        selectedReq.afecta_stock &&
+        (selectedReq.estado === "Aprobado" || selectedReq.estado === "Enviado");
+      const qtyToAdjust =
+        editingDetailItem.cantidad_aprobada !== undefined && editingDetailItem.cantidad_aprobada !== null
+          ? Number(editingDetailItem.cantidad_aprobada)
+          : Number(editingDetailItem.cantidad_solicitada);
+
+      if (stockAlreadyDeducted && qtyToAdjust > 0 && oldVariantId !== newVariantId) {
+        // 1. Devolver stock al producto/talla anterior
+        if (oldVariantId) {
+          const { data: oldPtData, error: oldPtErr } = await supabase
+            .from("producto_tallas")
+            .select("stock_actual")
+            .eq("id", oldVariantId)
+            .single();
+
+          if (oldPtErr) throw oldPtErr;
+
+          const prevStock = oldPtData.stock_actual;
+          const revertedStock = prevStock + qtyToAdjust;
+
+          const { error: revertErr } = await supabase
+            .from("producto_tallas")
+            .update({ stock_actual: revertedStock })
+            .eq("id", oldVariantId);
+
+          if (revertErr) throw revertErr;
+
+          const { error: audRevertErr } = await supabase
+            .from("auditoria_stock")
+            .insert({
+              producto_talla_id: oldVariantId,
+              usuario_id: user.id,
+              tipo_movimiento: "Ingreso",
+              cantidad: qtyToAdjust,
+              stock_previo: prevStock,
+              stock_nuevo: revertedStock,
+              motivo: `Reversión por cambio de producto en ${selectedReq.codigo}: ${cleanReason}`.slice(0, 255),
+              requerimiento_id: selectedReq.id
+            });
+
+          if (audRevertErr) throw audRevertErr;
+        }
+
+        // 2. Descontar stock al nuevo producto/talla
+        if (newVariantId) {
+          const { data: newPtData, error: newPtErr } = await supabase
+            .from("producto_tallas")
+            .select("stock_actual")
+            .eq("id", newVariantId)
+            .single();
+
+          if (newPtErr) throw newPtErr;
+
+          const prevNewStock = newPtData.stock_actual;
+          const updatedNewStock = Math.max(0, prevNewStock - qtyToAdjust);
+
+          const { error: deductErr } = await supabase
+            .from("producto_tallas")
+            .update({ stock_actual: updatedNewStock })
+            .eq("id", newVariantId);
+
+          if (deductErr) throw deductErr;
+
+          const { error: audDeductErr } = await supabase
+            .from("auditoria_stock")
+            .insert({
+              producto_talla_id: newVariantId,
+              usuario_id: user.id,
+              tipo_movimiento: "Salida",
+              cantidad: qtyToAdjust,
+              stock_previo: prevNewStock,
+              stock_nuevo: updatedNewStock,
+              motivo: `Cambio de producto en ${selectedReq.codigo}: ${cleanReason}`.slice(0, 255),
+              requerimiento_id: selectedReq.id
+            });
+
+          if (audDeductErr) throw audDeductErr;
+        }
+      }
+
+      const oldProdName = editingDetailItem.productos?.nombre || "Producto anterior";
+      const changeNote = `Cambio prod. (${oldProdName} → ${newProd.nombre}): ${cleanReason}`;
+      const existingMotivo = editingDetailItem.motivo_modificacion?.trim();
+      const finalMotivo = (existingMotivo ? `${existingMotivo} | ${changeNote}` : changeNote).slice(0, 255);
+
+      const { error: detUpdErr } = await supabase
+        .from("requerimiento_detalles")
+        .update({
+          producto_id: Number(changeProductNewId),
+          producto_talla_id: newVariantId,
+          motivo_modificacion: finalMotivo
+        })
+        .eq("id", editingDetailItem.id);
+
+      if (detUpdErr) throw detUpdErr;
+
+      await supabase
+        .from("requerimientos")
+        .update({ actualizado_en: new Date().toISOString() })
+        .eq("id", selectedReq.id);
+
+      setEdits(prev => ({
+        ...prev,
+        [editingDetailItem.id]: {
+          cantidad_aprobada: prev[editingDetailItem.id]?.cantidad_aprobada ?? editingDetailItem.cantidad_aprobada ?? editingDetailItem.cantidad_solicitada,
+          motivo_modificacion: finalMotivo
+        }
+      }));
+
+      setIsChangeProductModalOpen(false);
+      setEditingDetailItem(null);
+      setChangeProductNewId("");
+      setChangeProductNewVariantId("");
+      setChangeProductReason("");
+
+      await refreshSelectedRequirement(selectedReq.id);
+      loadRequerimientosList();
+      alert(
+        stockAlreadyDeducted && oldVariantId !== newVariantId && qtyToAdjust > 0
+          ? "Producto actualizado con éxito y stock ajustado automáticamente en almacén."
+          : "Producto actualizado con éxito."
+      );
+    } catch (err: any) {
+      console.error("Error changing product in requirement:", err);
+      alert("Error al cambiar el producto: " + (err.message || err));
     } finally {
       setSubmittingAction(false);
     }
@@ -2448,6 +2704,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
     const canSend = selectedReq.estado === "Aprobado" && (role === "admin" || role === "logistica" || role === "almacen") && role !== "gerencia";
     const canReceive = selectedReq.estado === "Enviado" && (role === "admin" || role === "logistica" || role === "almacen" || (user && selectedReq.usuario_solicitante_id === user.id)) && role !== "gerencia";
     const canComplete = selectedReq.estado === "Entregado Incompleto" && (role === "admin" || (user && selectedReq.usuario_solicitante_id === user.id)) && role !== "gerencia";
+    const canAdminChangeProduct = role === "admin" && ["Pendiente Aprobacion", "Aprobado", "Enviado"].includes(selectedReq.estado);
     
     // Check if role is authorized to see pricing and budgets
     const canSeePrices = role === "admin" || role === "logistica" || role === "almacen" || role === "gerencia";
@@ -2669,18 +2926,19 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                       <th className="px-4 py-3 text-center">Cant. Aprobada</th>
                       {canSeePrices && <th className="px-4 py-3 text-center">Costo (Aprobado)</th>}
                       <th className="px-4 py-3">Observación / Motivo Mod.</th>
+                      {canAdminChangeProduct && <th className="px-4 py-3 text-center">Acción</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
                     {modalLoading ? (
                       <tr>
-                        <td colSpan={canSeePrices ? 7 : 6} className="text-center p-8 text-slate-400">
+                        <td colSpan={(canSeePrices ? 7 : 6) + (canAdminChangeProduct ? 1 : 0)} className="text-center p-8 text-slate-400">
                           Cargando artículos...
                         </td>
                       </tr>
                     ) : reqDetails.length === 0 ? (
                       <tr>
-                        <td colSpan={canSeePrices ? 7 : 6} className="text-center p-8 text-slate-455 italic">
+                        <td colSpan={(canSeePrices ? 7 : 6) + (canAdminChangeProduct ? 1 : 0)} className="text-center p-8 text-slate-455 italic">
                           No hay artículos registrados.
                         </td>
                       </tr>
@@ -2766,6 +3024,19 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                                 </span>
                               )}
                             </td>
+                            {canAdminChangeProduct && (
+                              <td className="px-4 py-3 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenChangeProductModal(det)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 font-bold text-[11px] transition-colors cursor-pointer whitespace-nowrap"
+                                  title="Cambiar producto (solo Administrador)"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                  Cambiar
+                                </button>
+                              </td>
+                            )}
                           </tr>
                         );
                       })
@@ -3811,6 +4082,156 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
           </div>
         )}
       </div>
+
+      {/* Admin Change Product Modal */}
+      {isChangeProductModalOpen && selectedReq && editingDetailItem && role === "admin" && (() => {
+        const availableProducts = productos.filter((p) =>
+          selectedReq.tipo_solicitud === "Uniformes_Almacen" ? p.es_uniforme : true
+        );
+        const selectedNewProd = productos.find((p) => p.id === Number(changeProductNewId));
+        const newProdVariants = selectedNewProd?.producto_tallas || [];
+        const willAdjustStock =
+          selectedReq.afecta_stock &&
+          (selectedReq.estado === "Aprobado" || selectedReq.estado === "Enviado") &&
+          Number(editingDetailItem.cantidad_aprobada ?? editingDetailItem.cantidad_solicitada) > 0;
+
+        return (
+          <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-lg animate-scale-in">
+              <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between rounded-t-xl">
+                <div>
+                  <h3 className="font-heading font-bold text-slate-800 text-sm flex items-center gap-2">
+                    <Pencil className="w-4 h-4 text-blue-600" />
+                    Cambiar Producto — {selectedReq.codigo}
+                  </h3>
+                  <span className="text-[11px] text-slate-400 font-medium">
+                    Acción exclusiva de Administrador (Estado: {selectedReq.estado})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsChangeProductModalOpen(false)}
+                  className="text-slate-400 hover:text-slate-600 font-bold font-sans p-1"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <form onSubmit={handleSubmitChangeProduct} className="p-6 space-y-4">
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs space-y-1">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                    Producto Actual
+                  </span>
+                  <div className="font-bold text-slate-800">
+                    {editingDetailItem.productos?.nombre || "Producto"}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                    <span className="font-mono">SKU: {editingDetailItem.productos?.sku || "—"}</span>
+                    <span>•</span>
+                    <span>Talla: <strong>{editingDetailItem.producto_tallas?.tallas?.valor || "Estándar"}</strong></span>
+                    <span>•</span>
+                    <span>Cant. aprobada: <strong>{editingDetailItem.cantidad_aprobada ?? editingDetailItem.cantidad_solicitada}</strong></span>
+                  </div>
+                  {editingDetailItem.observacion && (
+                    <div className="text-[11px] text-blue-700 bg-blue-50/70 border border-blue-100 rounded px-2 py-1 mt-1">
+                      <strong>Obs. del solicitante:</strong> {editingDetailItem.observacion}
+                    </div>
+                  )}
+                </div>
+
+                {willAdjustStock && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg p-3 text-[11px] flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Este requerimiento ya afectó stock. Al guardar, el sistema <strong>devolverá automáticamente</strong> el stock del producto anterior y <strong>descontará</strong> del nuevo, registrando ambos movimientos en Auditoría de Stock.
+                    </span>
+                  </div>
+                )}
+
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">
+                    Nuevo Producto
+                  </label>
+                  {loadingProductsForChange ? (
+                    <div className="flex items-center gap-2 text-xs text-slate-500 py-2">
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                      Cargando catálogo de productos...
+                    </div>
+                  ) : (
+                    <SearchableSelect
+                      value={changeProductNewId}
+                      placeholder="Buscar y seleccionar el nuevo producto..."
+                      searchPlaceholder="Buscar por nombre, SKU o unidad..."
+                      options={availableProducts.map((p) => ({
+                        value: p.id,
+                        label: p.nombre,
+                        detail: `${p.sku || "Sin SKU"} · U.M.: ${p.unidades_medida?.nombre || "-"} · ${p.es_uniforme ? "Prenda" : "Insumo"}`,
+                        searchText: `${p.sku || ""} ${p.unidades_medida?.nombre || ""}`
+                      }))}
+                      onChange={handleChangeProductSelect}
+                    />
+                  )}
+                </div>
+
+                {selectedNewProd && newProdVariants.length > 0 && (
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">
+                      Talla / Variante
+                    </label>
+                    <select
+                      required
+                      value={changeProductNewVariantId}
+                      onChange={(e) => setChangeProductNewVariantId(e.target.value === "" ? "" : Number(e.target.value))}
+                      className="w-full p-2.5 border border-slate-250 rounded-lg text-xs font-semibold text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-blue-100"
+                    >
+                      <option value="">Seleccione una talla / variante...</option>
+                      {newProdVariants.map((pt: any) => (
+                        <option key={pt.id} value={pt.id}>
+                          {pt.tallas?.valor || "Única"}
+                          {selectedReq.afecta_stock ? ` (Stock actual: ${pt.stock_actual})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block mb-1.5">
+                    Motivo del Cambio (Obligatorio)
+                  </label>
+                  <textarea
+                    required
+                    rows={3}
+                    placeholder="Ej: Reemplazo de 'Producto no registrado' por ítem creado en catálogo / Corrección de medida..."
+                    value={changeProductReason}
+                    onChange={(e) => setChangeProductReason(e.target.value)}
+                    className="w-full p-2.5 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 font-medium"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsChangeProductModalOpen(false)}
+                    disabled={submittingAction}
+                    className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-bold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submittingAction || loadingProductsForChange}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold transition-colors disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {submittingAction && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                    {submittingAction ? "Guardando..." : "Guardar Cambio"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* System alert / confirm Modal */}
       {systemAlert.show && (
