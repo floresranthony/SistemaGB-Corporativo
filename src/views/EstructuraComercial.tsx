@@ -22,6 +22,9 @@ import {
 import * as XLSX from "xlsx";
 import { SedeLocationPicker } from "../components/common/SedeLocationPicker";
 import { SedeDetailModal } from "../components/common/SedeDetailModal";
+import { ProveedoresPorClientePanel } from "../components/ProveedoresPorClientePanel";
+import { canEditFinancialData, canViewFinancialData } from "../utils/pricingUtils";
+import { Building2 } from "lucide-react";
 
 const cleanUrl = (url: string | null | undefined): string => {
   if (!url) return "";
@@ -31,14 +34,16 @@ const cleanUrl = (url: string | null | undefined): string => {
   return url;
 };
 
-type StructureTab = "empresas" | "clientes" | "sedes";
+type StructureTab = "empresas" | "clientes" | "sedes" | "proveedores_cliente";
 
 export function EstructuraComercial() {
-  const { role } = useAuth();
+  const { user, role } = useAuth();
   const currentRole = role || "admin";
   const isReclutador = currentRole === "reclutador" || currentRole === "reclutamiento";
   const showBudget = currentRole !== "supervisor" && currentRole !== "rrhh" && !isReclutador;
   const canWrite = (currentRole === "admin" || currentRole === "logistica") && currentRole !== "gerencia";
+  const canViewClientSuppliers = canViewFinancialData(currentRole);
+  const canEditClientSuppliers = canEditFinancialData(currentRole);
 
   const [activeTab, setActiveTab] = useState<StructureTab>(isReclutador ? "sedes" : "empresas");
   const [loading, setLoading] = useState(false);
@@ -781,7 +786,7 @@ export function EstructuraComercial() {
               Importar Excel
             </button>
           )}
-          {canWrite && (
+          {canWrite && activeTab !== "proveedores_cliente" && (
             <button 
               onClick={handleOpenAdd}
               className="inline-flex items-center gap-2 bg-blue-600 text-white px-4 py-2.5 rounded-lg text-sm font-semibold shadow-lg shadow-blue-200 hover:bg-blue-700 active:scale-95 transition-all"
@@ -794,7 +799,7 @@ export function EstructuraComercial() {
       </div>
 
       {/* Bento Metrics Card Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className={`grid grid-cols-1 sm:grid-cols-2 ${canViewClientSuppliers ? "lg:grid-cols-4" : "sm:grid-cols-3"} gap-4`}>
         <button 
           onClick={() => setActiveTab("empresas")}
           className={`p-5 rounded-2xl border text-left flex items-center space-x-4 transition-all ${
@@ -845,9 +850,35 @@ export function EstructuraComercial() {
             <span className="text-2xl font-black text-slate-900">{sedes.length}</span>
           </div>
         </button>
+
+        {canViewClientSuppliers && (
+          <button
+            onClick={() => setActiveTab("proveedores_cliente")}
+            className={`p-5 rounded-2xl border text-left flex items-center space-x-4 transition-all ${
+              activeTab === "proveedores_cliente"
+                ? "bg-white border-violet-500 shadow-md shadow-violet-50/50"
+                : "bg-white/60 hover:bg-white border-slate-100 shadow-sm"
+            }`}
+          >
+            <div className="p-3 bg-violet-50 text-violet-600 rounded-xl">
+              <Building2 className="w-6 h-6" />
+            </div>
+            <div>
+              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider block">Proveedores / Cliente</span>
+              <span className="text-sm font-extrabold text-violet-700">Matriz de Reglas</span>
+            </div>
+          </button>
+        )}
       </div>
 
-      {/* Main Table Panel */}
+      {/* Main Table Panel or Client Suppliers Matrix */}
+      {activeTab === "proveedores_cliente" && canViewClientSuppliers ? (
+        <ProveedoresPorClientePanel
+          clientes={clientes}
+          userId={user?.id}
+          canWrite={canEditClientSuppliers}
+        />
+      ) : (
       <div className="bg-white rounded-2xl shadow-sm border border-slate-100 flex flex-col overflow-hidden min-h-[400px]">
         {/* Filter & Actions Bar */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between p-5 border-b border-slate-100 gap-4 bg-slate-50/10">
@@ -1210,6 +1241,7 @@ export function EstructuraComercial() {
           <span>Mostrando {currentList.length} registros</span>
         </div>
       </div>
+      )}
 
       {/* Modal Centrado Panorámico para Creación / Edición */}
       {isModalOpen && (

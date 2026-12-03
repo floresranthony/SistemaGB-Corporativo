@@ -17,10 +17,12 @@ import { KardexEntregas } from "../views/KardexEntregas";
 import { CatalogosAlmacen } from "../views/CatalogosAlmacen.tsx";
 import { InventarioUniformes } from "../views/InventarioUniformes.tsx";
 import { AuditoriaStock } from "../views/AuditoriaStock.tsx";
+import { AuditoriaPrecios } from "../views/AuditoriaPrecios.tsx";
 import { MisSolicitudes } from "../views/MisSolicitudes.tsx";
 import { BandejaAprobaciones } from "../views/BandejaAprobaciones.tsx";
 import { DespachosEntregas } from "../views/DespachosEntregas.tsx";
 import { DashboardLogistica } from "../views/DashboardLogistica.tsx";
+import { DashboardGastos } from "../views/DashboardGastos.tsx";
 import { Reportes } from "../views/Reportes";
 import { TareoSedes } from "../views/TareoSedes";
 import { navigationStructure } from "../navigation";
@@ -44,7 +46,7 @@ const isPathAllowed = (path: string, currentRole: string): boolean => {
       if (item.path === path) {
         // Logistica permissions
         if (currentRole === "logistica") {
-          if (group.name === "Dashboards" && item.path !== "/dashboards/logistico") return false;
+          if (group.name === "Dashboards" && item.path !== "/dashboards/logistico" && item.path !== "/dashboards/gastos") return false;
           if (group.name === "Pizarra Digital") return false;
           if (group.name === "Recursos Humanos" && item.path !== "/rrhh/fichas") return false;
           if (group.name === "Configuración" && item.path === "/config/accesos") return false;
@@ -63,6 +65,7 @@ const isPathAllowed = (path: string, currentRole: string): boolean => {
         // Almacen permissions
         if (currentRole === "almacen") {
           if (group.name === "Dashboards" && item.path !== "/dashboards/logistico") return false;
+          if (item.path === "/almacen/auditoria-precios") return false;
           if (group.name === "Pizarra Digital") return false;
           if (group.name === "Recursos Humanos" && item.path !== "/rrhh/fichas") return false;
           if (group.name === "Requerimientos" && item.path !== "/requerimientos/uniformes") return false;
@@ -239,6 +242,8 @@ export function Layout() {
         return <InventarioUniformes />;
       case "/almacen/auditoria":
         return <AuditoriaStock />;
+      case "/almacen/auditoria-precios":
+        return <AuditoriaPrecios />;
       case "/requerimientos/materiales":
         return <MisSolicitudes defaultTab="Materiales_y_EPP" lockTab={true} />;
       case "/requerimientos/uniformes":
@@ -249,6 +254,8 @@ export function Layout() {
         return <MisSolicitudes />;
       case "/dashboards/logistico":
         return <DashboardLogistica />;
+      case "/dashboards/gastos":
+        return <DashboardGastos />;
       default:
         return <PlaceholderView title={currentViewTitle} />;
     }

@@ -2,6 +2,25 @@ import React, { useState, useEffect } from "react";
 import { supabase } from "../utils/supabase";
 import { useAuth } from "../utils/authContext";
 import { SearchableSelect } from "../components/SearchableSelect";
+import { ResumenProveedoresReqModal } from "../components/ResumenProveedoresReqModal";
+import {
+  ProveedorSearchSelect,
+  QuickCreateProveedorModal,
+} from "../components/ProveedorSearchSelect";
+import {
+  calculateNormalizedPrices,
+  canEditFinancialData,
+  canViewFinancialData,
+  ClienteCategoriaProveedor,
+  ClienteProductoProveedor,
+  DEFAULT_IGV_RATE,
+  formatCurrencyPEN,
+  learnClientSupplierRule,
+  ProductoProveedor,
+  resolveSupplierForClientProduct,
+  upsertProductSupplierWithAudit,
+} from "../utils/pricingUtils";
+import { Building2 } from "lucide-react";
 import {
   ClipboardList,
   Search,
@@ -149,7 +168,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
     if (clienteFilter === "all") return listSedes;
     return listSedes.filter(s => String(s.cliente_id) === String(clienteFilter));
   }, [listSedes, clienteFilter]);
-  
+
   // --- DETAIL / ACTION STATE ---
   const [selectedReq, setSelectedReq] = useState<Requerimiento | null>(null);
   const [reqDetails, setReqDetails] = useState<any[]>([]);
@@ -157,6 +176,34 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
 
   // Requisition Approval Edits
   const [edits, setEdits] = useState<Record<number, { cantidad_aprobada: number; motivo_modificacion: string }>>({});
+  const [pricingEdits, setPricingEdits] = useState<
+    Record<
+      number,
+      {
+        proveedor_id: number | "";
+        producto_proveedor_id: number | null;
+        nombre_producto_proveedor: string;
+        precio_unitario_origen: string;
+        incluye_igv: boolean;
+        motivo_precio: string;
+        remember_rule: boolean;
+        remember_scope: "PRODUCTO" | "CATEGORIA";
+        tariff_existed: boolean;
+        tariff_original_price: number | null;
+        tariff_original_igv: boolean | null;
+        tariff_original_name: string | null;
+        resolved_source?: string;
+      }
+    >
+  >({});
+  const [allProveedores, setAllProveedores] = useState<any[]>([]);
+  const [detailProductTariffs, setDetailProductTariffs] = useState<ProductoProveedor[]>([]);
+  const [pricingSchemaAvailable, setPricingSchemaAvailable] = useState<boolean>(true);
+  const [isResumenProvModalOpen, setIsResumenProvModalOpen] = useState<boolean>(false);
+  const [quickCreateProvContext, setQuickCreateProvContext] = useState<{
+    det: any;
+    initialName?: string;
+  } | null>(null);
   const [isRejectModalOpen, setIsRejectModalOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [submittingAction, setSubmittingAction] = useState(false);
@@ -319,7 +366,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
 
     const categoryName = prod.categorias_producto?.nombre?.toLowerCase() || "";
     const productName = prod.nombre.toLowerCase();
-    
+
     let defaultTallaValor = "";
     if (categoryName.includes("polo") || productName.includes("polo") || categoryName.includes("camisa") || productName.includes("camisa") || categoryName.includes("casaca") || productName.includes("casaca")) {
       defaultTallaValor = vin.personas?.talla_polo || "";
@@ -464,7 +511,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
       if (role === "supervisor" || role === "rrhh" || role === "reclutador" || role === "reclutamiento") {
         query = query.eq("usuario_solicitante_id", user.id);
       }
-      
+
       if (role === "logistica" || role === "almacen") {
         query = query.neq("estado", "Borrador");
       }
@@ -499,7 +546,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
         `)
         .eq("activo", true)
         .order("nombre");
-      
+
       if (prodErr) throw prodErr;
       setProductos(prodData || []);
 
@@ -536,7 +583,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
           .eq("usuario_id", user.id);
 
         const assignedIds = relationData?.map(r => r.sede_id) || [];
-        
+
         if (assignedIds.length > 0) {
           sedesQuery = sedesQuery.in("id", assignedIds);
         } else {
@@ -581,8 +628,8 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
 
       const matched = recentReqs?.find(
         (r) => (r.personal_contacto && r.personal_contacto.trim() !== "") ||
-               (r.horario_atencion && r.horario_atencion.trim() !== "") ||
-               (r.numero_contacto && r.numero_contacto.trim() !== "")
+          (r.horario_atencion && r.horario_atencion.trim() !== "") ||
+          (r.numero_contacto && r.numero_contacto.trim() !== "")
       );
 
       if (matched) {
@@ -626,7 +673,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
         `)
         .eq("sede_id", sedeId)
         .eq("estado", "Activo");
-      
+
       setVinculos(vData || []);
     } catch (err) {
       console.error("Error loading workers for sede:", err);
@@ -638,13 +685,15 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
       .from("requerimiento_detalles")
       .select(`
         *,
+        proveedores (id, razon_social, ruc),
         productos (
           id,
           nombre,
           sku,
+          categoria_id,
           precio_unitario,
           unidades_medida (nombre, codigo),
-          categorias_producto (nombre),
+          categorias_producto (id, nombre),
           producto_tallas (
             id,
             talla_id,
@@ -657,7 +706,35 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
       `)
       .eq("requerimiento_id", reqId);
 
-    if (detailErr) throw detailErr;
+    if (detailErr) {
+      // Fallback si aún no se ha aplicado la migración SQL de proveedor_id en requerimiento_detalles
+      const { data: legacyData, error: legacyErr } = await supabase
+        .from("requerimiento_detalles")
+        .select(`
+          *,
+          productos (
+            id,
+            nombre,
+            sku,
+            categoria_id,
+            precio_unitario,
+            unidades_medida (nombre, codigo),
+            categorias_producto (id, nombre),
+            producto_tallas (
+              id,
+              talla_id,
+              stock_actual,
+              tallas (id, valor)
+            )
+          ),
+          producto_tallas (id, tallas (valor)),
+          vinculos_laborales (id, personas(nombres, apellidos))
+        `)
+        .eq("requerimiento_id", reqId);
+      if (legacyErr) throw legacyErr;
+      setPricingSchemaAvailable(false);
+      return legacyData || [];
+    }
     return data || [];
   };
 
@@ -724,6 +801,102 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
         };
       });
       setEdits(initialEdits);
+
+      // Si el rol puede ver/gestionar información financiera, cargar tarifarios y reglas del cliente
+      if (canViewFinancialData(role)) {
+        const productIds = Array.from(new Set(details.map((d: any) => d.producto_id).filter(Boolean)));
+        const clienteId = req.sedes?.clientes?.id || null;
+
+        const [provRes, tariffsRes, catRulesRes, prodRulesRes] = await Promise.all([
+          supabase.from("proveedores").select("id, ruc, razon_social, activo").eq("activo", true).order("razon_social"),
+          productIds.length > 0
+            ? supabase
+              .from("producto_proveedores")
+              .select("*, proveedores (id, ruc, razon_social, activo)")
+              .in("producto_id", productIds)
+              .eq("activo", true)
+            : Promise.resolve({ data: [], error: null }),
+          clienteId
+            ? supabase.from("cliente_categoria_proveedores").select("*").eq("cliente_id", clienteId).eq("activo", true)
+            : Promise.resolve({ data: [], error: null }),
+          clienteId
+            ? supabase.from("cliente_producto_proveedores").select("*").eq("cliente_id", clienteId)
+            : Promise.resolve({ data: [], error: null }),
+        ]);
+
+        setAllProveedores(provRes.data || []);
+
+        if (!tariffsRes.error) {
+          setPricingSchemaAvailable(true);
+          const tariffs = (tariffsRes.data || []) as ProductoProveedor[];
+          const catRules = (catRulesRes.data || []) as ClienteCategoriaProveedor[];
+          const prodRules = (prodRulesRes.data || []) as ClienteProductoProveedor[];
+          setDetailProductTariffs(tariffs);
+
+          const initPricing: Record<number, any> = {};
+          details.forEach((det: any) => {
+            const resolved = resolveSupplierForClientProduct({
+              clienteId,
+              productoId: det.producto_id,
+              categoriaId: det.productos?.categoria_id ?? det.productos?.categorias_producto?.id ?? null,
+              clientProductRules: prodRules,
+              clientCategoryRules: catRules,
+              productSuppliers: tariffs,
+            });
+
+            const effectiveProvId = det.proveedor_id || resolved?.proveedor_id || "";
+            const matchingTariff = effectiveProvId
+              ? tariffs.find((t) => t.producto_id === det.producto_id && t.proveedor_id === Number(effectiveProvId))
+              : null;
+
+            const initialPrice =
+              det.precio_unitario_origen != null
+                ? String(Number(det.precio_unitario_origen))
+                : matchingTariff
+                  ? String(Number(matchingTariff.precio_unitario))
+                  : resolved?.precio_unitario_origen != null
+                    ? String(resolved.precio_unitario_origen)
+                    : "";
+
+            const initialIgv =
+              det.precio_unitario_origen != null
+                ? det.incluye_igv !== false
+                : matchingTariff
+                  ? matchingTariff.incluye_igv !== false
+                  : resolved?.incluye_igv ?? true;
+
+            const initialCommercialName =
+              det.nombre_producto_proveedor ||
+              matchingTariff?.nombre_producto_proveedor ||
+              resolved?.nombre_producto_proveedor ||
+              det.productos?.nombre ||
+              "";
+
+            const cameUnassigned = !det.proveedor_id && (!resolved || !resolved.precio_unitario_origen);
+
+            initPricing[det.id] = {
+              proveedor_id: effectiveProvId,
+              producto_proveedor_id: det.producto_proveedor_id || matchingTariff?.id || resolved?.producto_proveedor_id || null,
+              nombre_producto_proveedor: initialCommercialName,
+              precio_unitario_origen: initialPrice,
+              incluye_igv: initialIgv,
+              motivo_precio: "",
+              remember_rule: cameUnassigned,
+              remember_scope: "PRODUCTO" as const,
+              tariff_existed: !!matchingTariff,
+              tariff_original_price: matchingTariff ? Number(matchingTariff.precio_unitario) : null,
+              tariff_original_igv: matchingTariff ? Boolean(matchingTariff.incluye_igv) : null,
+              tariff_original_name: matchingTariff ? matchingTariff.nombre_producto_proveedor || null : null,
+              resolved_source: resolved?.source,
+            };
+          });
+          setPricingEdits(initPricing);
+        } else {
+          setPricingSchemaAvailable(false);
+          setDetailProductTariffs([]);
+          setPricingEdits({});
+        }
+      }
     } catch (err) {
       console.error("Error loading details:", err);
       alert("Error al cargar los detalles del requerimiento.");
@@ -840,6 +1013,84 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
     }));
   };
 
+  const handlePricingSupplierChange = (det: any, newProveedorIdStr: string) => {
+    const provId = newProveedorIdStr ? Number(newProveedorIdStr) : "";
+    const matchingTariff = provId
+      ? detailProductTariffs.find(
+        (t) => t.producto_id === det.producto_id && t.proveedor_id === Number(provId)
+      )
+      : null;
+
+    setPricingEdits((prev) => {
+      const current = prev[det.id] || {
+        proveedor_id: "",
+        producto_proveedor_id: null,
+        nombre_producto_proveedor: det.productos?.nombre || "",
+        precio_unitario_origen: "",
+        incluye_igv: true,
+        motivo_precio: "",
+        remember_rule: true,
+        remember_scope: "PRODUCTO" as const,
+        tariff_existed: false,
+        tariff_original_price: null,
+        tariff_original_igv: null,
+        tariff_original_name: null,
+      };
+      return {
+        ...prev,
+        [det.id]: {
+          ...current,
+          proveedor_id: provId,
+          producto_proveedor_id: matchingTariff?.id || null,
+          nombre_producto_proveedor:
+            matchingTariff?.nombre_producto_proveedor || det.productos?.nombre || "",
+          precio_unitario_origen: matchingTariff
+            ? String(Number(matchingTariff.precio_unitario))
+            : "",
+          incluye_igv: matchingTariff ? matchingTariff.incluye_igv !== false : true,
+          tariff_existed: !!matchingTariff,
+          tariff_original_price: matchingTariff ? Number(matchingTariff.precio_unitario) : null,
+          tariff_original_igv: matchingTariff ? Boolean(matchingTariff.incluye_igv) : null,
+          tariff_original_name: matchingTariff ? matchingTariff.nombre_producto_proveedor || null : null,
+          remember_rule: true,
+        },
+      };
+    });
+  };
+
+  const handlePricingFieldChange = (
+    detailId: number,
+    field:
+      | "nombre_producto_proveedor"
+      | "precio_unitario_origen"
+      | "incluye_igv"
+      | "motivo_precio"
+      | "remember_rule"
+      | "remember_scope",
+    value: any
+  ) => {
+    setPricingEdits((prev) => ({
+      ...prev,
+      [detailId]: {
+        ...prev[detailId],
+        [field]: value,
+      },
+    }));
+  };
+
+  const isPricingChanged = (detailId: number) => {
+    const p = pricingEdits[detailId];
+    if (!p || !p.proveedor_id) return false;
+    if (!p.tariff_existed) return true;
+    const newPrice = parseFloat(p.precio_unitario_origen || "0");
+    const oldPrice = p.tariff_original_price ?? 0;
+    return (
+      Math.abs(newPrice - oldPrice) > 0.0001 ||
+      Boolean(p.incluye_igv) !== Boolean(p.tariff_original_igv) ||
+      (p.nombre_producto_proveedor || "").trim() !== (p.tariff_original_name || "").trim()
+    );
+  };
+
   const isLineAltered = (det: any) => {
     const edit = edits[det.id];
     if (!edit) return false;
@@ -850,6 +1101,11 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
     if (!selectedReq || !user) return;
 
     let validationFailed = false;
+    const missingPricingItems: string[] = [];
+    const canManagePricingHere = pricingSchemaAvailable && canEditFinancialData(role);
+    const enforceMandatoryPricing =
+      canManagePricingHere && selectedReq.tipo_solicitud === "Materiales_y_EPP";
+
     reqDetails.forEach((det) => {
       const edit = edits[det.id];
       if (!edit || edit.cantidad_aprobada < 0 || edit.cantidad_aprobada > det.cantidad_solicitada) {
@@ -858,10 +1114,24 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
       if (isLineAltered(det) && (!edit?.motivo_modificacion || !edit.motivo_modificacion.trim())) {
         validationFailed = true;
       }
+      if (enforceMandatoryPricing && (edit?.cantidad_aprobada || 0) > 0) {
+        const pEdit = pricingEdits[det.id];
+        const parsedPrice = parseFloat(pEdit?.precio_unitario_origen || "0");
+        if (!pEdit?.proveedor_id || isNaN(parsedPrice) || parsedPrice <= 0) {
+          missingPricingItems.push(det.productos?.nombre || `Ítem #${det.id}`);
+        }
+      }
     });
 
     if (validationFailed) {
       alert("Por favor, ingrese un Motivo de Modificación para todas las filas cuyas cantidades aprobadas difieran de las solicitadas.");
+      return;
+    }
+
+    if (missingPricingItems.length > 0) {
+      alert(
+        `Antes de aprobar, asigna Proveedor y Precio (> 0) en las siguientes líneas aprobadas:\n• ${missingPricingItems.join("\n• ")}`
+      );
       return;
     }
 
@@ -871,16 +1141,89 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
         setSubmittingAction(true);
         setError(null);
         try {
+          const clienteId = selectedReq.sedes?.clientes?.id || null;
+
           for (const det of reqDetails) {
             const edit = edits[det.id];
             const approvedQty = edit.cantidad_aprobada;
             const reason = isLineAltered(det) ? edit.motivo_modificacion : (det.motivo_modificacion || null);
 
+            let snapshotFields: Record<string, any> = {};
+
+            if (canManagePricingHere) {
+              const pEdit = pricingEdits[det.id];
+              const provIdNum = pEdit?.proveedor_id ? Number(pEdit.proveedor_id) : null;
+              const priceNum = parseFloat(pEdit?.precio_unitario_origen || "0");
+
+              if (provIdNum && !isNaN(priceNum) && priceNum > 0) {
+                let savedTariffId = pEdit.producto_proveedor_id;
+                const normalized = calculateNormalizedPrices(
+                  priceNum,
+                  pEdit.incluye_igv !== false,
+                  DEFAULT_IGV_RATE
+                );
+
+                // Registrar/actualizar tarifa + auditoría de precios si es nueva o cambió
+                if (isPricingChanged(det.id)) {
+                  const savedTariff = await upsertProductSupplierWithAudit({
+                    productoId: det.producto_id,
+                    proveedorId: provIdNum,
+                    nombreProductoProveedor:
+                      pEdit.nombre_producto_proveedor?.trim() || det.productos?.nombre || null,
+                    precioUnitario: priceNum,
+                    incluyeIgv: pEdit.incluye_igv !== false,
+                    tasaIgv: DEFAULT_IGV_RATE,
+                    esPreferido:
+                      !pEdit.tariff_existed &&
+                      detailProductTariffs.filter((t) => t.producto_id === det.producto_id).length === 0,
+                    activo: true,
+                    origen: "APROBACION_REQUERIMIENTO",
+                    motivo:
+                      pEdit.motivo_precio?.trim() ||
+                      (pEdit.tariff_existed
+                        ? `Actualización de precio en aprobación ${selectedReq.codigo}`
+                        : `Alta de tarifa en aprobación ${selectedReq.codigo} (Modo Mes 1)`),
+                    usuarioId: user.id,
+                    requerimientoId: selectedReq.id,
+                  });
+                  savedTariffId = savedTariff?.id ?? savedTariffId;
+                }
+
+                // Aprendizaje automático (Opción 3): recordar proveedor para este cliente
+                if (pEdit.remember_rule && clienteId) {
+                  await learnClientSupplierRule({
+                    clienteId,
+                    productoId: det.producto_id,
+                    categoriaId:
+                      det.productos?.categoria_id ?? det.productos?.categorias_producto?.id ?? null,
+                    proveedorId: provIdNum,
+                    scope: pEdit.remember_scope || "PRODUCTO",
+                    usuarioId: user.id,
+                  });
+                }
+
+                snapshotFields = {
+                  proveedor_id: provIdNum,
+                  producto_proveedor_id: savedTariffId,
+                  nombre_producto_proveedor:
+                    pEdit.nombre_producto_proveedor?.trim() || det.productos?.nombre || null,
+                  incluye_igv: normalized.incluyeIgv,
+                  tasa_igv: normalized.tasaIgv,
+                  precio_unitario_origen: normalized.precioOrigen,
+                  precio_unitario_sin_igv: normalized.precioSinIgv,
+                  precio_unitario_con_igv: normalized.precioConIgv,
+                  moneda: "PEN",
+                  precio_fecha_referencia: selectedReq.fecha_solicitud || new Date().toISOString(),
+                };
+              }
+            }
+
             const { error: detUpdErr } = await supabase
               .from("requerimiento_detalles")
               .update({
                 cantidad_aprobada: approvedQty,
-                motivo_modificacion: reason
+                motivo_modificacion: reason,
+                ...snapshotFields,
               })
               .eq("id", det.id);
 
@@ -1295,7 +1638,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
             .single();
 
           const details = await fetchRequestDetails(reqId);
-          
+
           for (const det of details) {
             const { error: detErr } = await supabase
               .from("requerimiento_detalles")
@@ -1350,7 +1693,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
     try {
       const details = await fetchRequestDetails(req.id);
       setReqDetails(details);
-      
+
       const initialQtys: Record<number, number> = {};
       details.forEach((det: any) => {
         initialQtys[det.id] = det.cantidad_aprobada;
@@ -1500,8 +1843,8 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
         .insert({
           usuario_id: selectedReq.usuario_solicitante_id,
           titulo: nextStatus === "Entregado" ? "Requerimiento Entregado" : "Entrega Incompleta",
-          mensaje: nextStatus === "Entregado" 
-            ? `Tu requerimiento ${selectedReq.codigo} ha sido entregado por completo.` 
+          mensaje: nextStatus === "Entregado"
+            ? `Tu requerimiento ${selectedReq.codigo} ha sido entregado por completo.`
             : `Tu requerimiento ${selectedReq.codigo} ha sido entregado de forma incompleta.`,
           tipo: "estado_requerimiento",
           link: "/requerimientos/solicitudes"
@@ -1838,9 +2181,50 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
         reqId = reqHead.id;
       }
 
+      // Resolución silenciosa de proveedor y tarifa vigente a la fecha de creación (invisible para supervisor)
+      const sedeObj = sedes.find((s) => Number(s.id) === Number(selectedSedeId));
+      const resolvedClienteId = sedeObj?.clientes?.id || (selectedClienteId ? Number(selectedClienteId) : null);
+      const cartProductIds = Array.from(new Set(cart.map((item) => item.producto.id).filter(Boolean)));
+      const nowRefIso = new Date().toISOString();
+
+      let tariffsForCreation: ProductoProveedor[] = [];
+      let catRulesForCreation: ClienteCategoriaProveedor[] = [];
+      let prodRulesForCreation: ClienteProductoProveedor[] = [];
+      let canAttachPricingSnapshot = false;
+
+      if (cartProductIds.length > 0) {
+        const [tRes, cRes, pRes] = await Promise.all([
+          supabase
+            .from("producto_proveedores")
+            .select("*")
+            .in("producto_id", cartProductIds)
+            .eq("activo", true),
+          resolvedClienteId
+            ? supabase
+              .from("cliente_categoria_proveedores")
+              .select("*")
+              .eq("cliente_id", resolvedClienteId)
+              .eq("activo", true)
+            : Promise.resolve({ data: [], error: null }),
+          resolvedClienteId
+            ? supabase
+              .from("cliente_producto_proveedores")
+              .select("*")
+              .eq("cliente_id", resolvedClienteId)
+            : Promise.resolve({ data: [], error: null }),
+        ]);
+
+        if (!tRes.error) {
+          canAttachPricingSnapshot = true;
+          tariffsForCreation = (tRes.data || []) as ProductoProveedor[];
+          catRulesForCreation = (cRes.data || []) as ClienteCategoriaProveedor[];
+          prodRulesForCreation = (pRes.data || []) as ClienteProductoProveedor[];
+        }
+      }
+
       const detailsToInsert = cart.map(item => {
         const finalQty = Math.max(1, parseInt(String(item.cantidad)) || 1);
-        return {
+        const baseDetail: Record<string, any> = {
           requerimiento_id: reqId,
           producto_id: item.producto.id,
           producto_talla_id: item.productoTallaId || null,
@@ -1849,6 +2233,32 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
           cantidad_aprobada: finalQty,
           observacion: item.observacion || null
         };
+
+        if (canAttachPricingSnapshot) {
+          const resolved = resolveSupplierForClientProduct({
+            clienteId: resolvedClienteId,
+            productoId: item.producto.id,
+            categoriaId: item.producto.categoria_id ?? item.producto.categorias_producto?.id ?? null,
+            clientProductRules: prodRulesForCreation,
+            clientCategoryRules: catRulesForCreation,
+            productSuppliers: tariffsForCreation,
+          });
+
+          if (resolved) {
+            baseDetail.proveedor_id = resolved.proveedor_id;
+            baseDetail.producto_proveedor_id = resolved.producto_proveedor_id;
+            baseDetail.nombre_producto_proveedor = resolved.nombre_producto_proveedor;
+            baseDetail.incluye_igv = resolved.incluye_igv;
+            baseDetail.tasa_igv = resolved.tasa_igv;
+            baseDetail.precio_unitario_origen = resolved.precio_unitario_origen;
+            baseDetail.precio_unitario_sin_igv = resolved.precio_unitario_sin_igv;
+            baseDetail.precio_unitario_con_igv = resolved.precio_unitario_con_igv;
+            baseDetail.moneda = resolved.moneda;
+            baseDetail.precio_fecha_referencia = nowRefIso;
+          }
+        }
+
+        return baseDetail;
       });
 
       const { error: detErr } = await supabase
@@ -1880,11 +2290,11 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
       setIsExtraordinarySupport(false);
       setEditingDraftId(null);
       setEditingDraftCode(null);
-      
+
       const successText = isDraft
         ? `Borrador guardado con éxito: ${code}`
         : `Solicitud enviada a logística con éxito: ${code}`;
-      
+
       alert(successText);
       setViewState("list");
     } catch (err: any) {
@@ -1913,7 +2323,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
     // Resolve dynamic company logo
     const internalCompany = selectedReq.sedes?.clientes?.empresas_internas;
     let companyLogo = "logo.png"; // Fallback to current global logo.png
-    
+
     if (internalCompany) {
       if (internalCompany.logo_url) {
         const rawLogo = internalCompany.logo_url;
@@ -1926,7 +2336,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
         // Fallback checks based on RUC or name if logo_url is empty in DB
         const rucClean = String(internalCompany.ruc || "").trim();
         const socialClean = String(internalCompany.razon_social || "").toLowerCase();
-        
+
         if (rucClean === "20601234567" || socialClean.includes("bax")) {
           companyLogo = "logo_bax.jpg";
         } else if (rucClean === "20609876543" || socialClean.includes("office") || socialClean.includes("mac")) {
@@ -2118,8 +2528,8 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                   </thead>
                   <tbody>
                     ${reqDetails.map((det, idx) => {
-                      const unitName = det.productos?.unidades_medida?.nombre || "Unidad";
-                      return `
+      const unitName = det.productos?.unidades_medida?.nombre || "Unidad";
+      return `
                         <tr style="page-break-inside: avoid;">
                           <td style="border: 1px solid black; padding: 5px; text-align: center;">${idx + 1}</td>
                           <td style="border: 1px solid black; padding: 5px; text-align: center; font-family: monospace; font-size: 9px;">${det.productos?.sku || "—"}</td>
@@ -2131,7 +2541,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                           <td style="border: 1px solid black; padding: 5px; font-style: italic; font-size: 9.5px;">${det.motivo_modificacion || det.observacion || "—"}</td>
                         </tr>
                       `;
-                    }).join("")}
+    }).join("")}
                   </tbody>
                 </table>
               </div>
@@ -2199,10 +2609,10 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
 
   const filteredRequerimientos = requerimientos.filter(req => {
     if (req.tipo_solicitud !== activeTab) return false;
-    
+
     // 1. Search Query Match (Code, Sede, Client)
     const q = searchTerm.toLowerCase().trim();
-    const codeMatch = !q || 
+    const codeMatch = !q ||
       req.codigo.toLowerCase().includes(q) ||
       (req.sedes?.nombre?.toLowerCase() || "").includes(q) ||
       (req.sedes?.clientes?.razon_social?.toLowerCase() || "").includes(q);
@@ -2212,10 +2622,10 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
 
     // 3. Sede Filter Match
     const sedeMatch = sedeFilter === "all" || String(req.sede_id) === String(sedeFilter);
-    
+
     // 4. Status Match
     const statusMatch = statusFilter === "all" || req.estado === statusFilter;
-    
+
     // 5. Supervisor Match (only matches user_solicitante_id if filter is selected)
     const supervisorMatch = supervisorFilter === "all" || String(req.usuario_solicitante_id) === supervisorFilter;
 
@@ -2231,23 +2641,23 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
   const activeProduct = productos.find(p => p.id === Number(selectedProductId));
   const activeProductVariants = activeProduct?.producto_tallas || [];
 
-  const isApproverRole = (role === "admin" || 
-    (role === "logistica" && activeTab === "Materiales_y_EPP") || 
+  const isApproverRole = (role === "admin" ||
+    (role === "logistica" && activeTab === "Materiales_y_EPP") ||
     ((role === "almacen" || role === "logistica") && activeTab === "Uniformes_Almacen")) && role !== "gerencia";
 
   // LIST VIEW RENDER
   const renderListView = () => {
     return (
       <div className="flex flex-col h-full space-y-4">
-          <div className="flex items-start sm:items-center justify-between gap-3 flex-shrink-0">
+        <div className="flex items-start sm:items-center justify-between gap-3 flex-shrink-0">
           <div className="space-y-1">
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest block">
               Requerimientos / Solicitudes
             </span>
             <h1 className="font-heading text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
               <ClipboardList className="w-8 h-8 text-blue-600" />
-              {lockTab 
-                ? (activeTab === "Materiales_y_EPP" ? "Requerimientos de Materiales" : "Requerimientos de Uniformes y EPP") 
+              {lockTab
+                ? (activeTab === "Materiales_y_EPP" ? "Requerimientos de Materiales" : "Requerimientos de Uniformes y EPP")
                 : "Gestión de Requerimientos"}
             </h1>
           </div>
@@ -2345,7 +2755,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
               </button>
             )}
           </div>
-          
+
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
             {/* 1. Código / Búsqueda */}
             <div>
@@ -2501,178 +2911,178 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
               </div>
             ) : (
               <>
-              <div className="hidden md:block">
-              <table className="w-full text-left min-w-[900px] border-collapse">
-                <thead className="sticky top-0 bg-white border-b border-slate-200 z-10">
-                  <tr className="text-[10px] font-bold text-slate-400 uppercase tracking-widest bg-slate-50/10">
-                    <th className="px-6 py-4">Código</th>
-                    <th className="px-6 py-4">Fecha</th>
-                    <th className="px-6 py-4">Solicitante</th>
-                    <th className="px-6 py-4">Sede / Unidad</th>
-                    <th className="px-6 py-4 text-center">Apoyo Ext.</th>
-                    <th className="px-6 py-4 text-center">Estado</th>
-                    <th className="px-6 py-4 text-right">Acciones</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
+                <div className="hidden md:block">
+                  <table className="w-full text-left min-w-[900px] border-collapse">
+                    <thead className="sticky top-0 bg-white border-b border-slate-200 z-10">
+                      <tr className="text-[10px] font-bold text-slate-400 uppercase tracking-widest bg-slate-50/10">
+                        <th className="px-6 py-4">Código</th>
+                        <th className="px-6 py-4">Fecha</th>
+                        <th className="px-6 py-4">Solicitante</th>
+                        <th className="px-6 py-4">Sede / Unidad</th>
+                        <th className="px-6 py-4 text-center">Apoyo Ext.</th>
+                        <th className="px-6 py-4 text-center">Estado</th>
+                        <th className="px-6 py-4 text-right">Acciones</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {filteredRequerimientos.map((req) => {
+                        const statusColors: Record<string, string> = {
+                          Borrador: "bg-slate-100 text-slate-700",
+                          "Pendiente Aprobacion": "bg-amber-100 text-amber-800",
+                          Aprobado: "bg-blue-100 text-blue-800",
+                          Enviado: "bg-purple-150 text-purple-800",
+                          Entregado: "bg-emerald-100 text-emerald-800",
+                          "Entregado Incompleto": "bg-fuchsia-100 text-fuchsia-800",
+                          Rechazado: "bg-red-100 text-red-800",
+                        };
+
+                        const solicitanteName = req.usuarios
+                          ? `${req.usuarios.nombres} ${req.usuarios.apellidos}`
+                          : "Sistema";
+
+                        const rawDate = new Date(req.fecha_solicitud);
+                        const formattedDate = !isNaN(rawDate.getTime())
+                          ? rawDate.toLocaleDateString("es-PE", { day: '2-digit', month: '2-digit', year: 'numeric' })
+                          : "—";
+
+                        const canSend = req.estado === "Aprobado" && (role === "admin" || role === "logistica" || role === "almacen") && role !== "gerencia";
+                        const canReceive = req.estado === "Enviado" && (role === "admin" || role === "logistica" || role === "almacen" || (user && req.usuario_solicitante_id === user.id)) && role !== "gerencia";
+                        const canComplete = req.estado === "Entregado Incompleto" && (role === "admin" || (user && req.usuario_solicitante_id === user.id)) && role !== "gerencia";
+
+                        return (
+                          <tr key={req.id} className="hover:bg-slate-50/50 transition-colors">
+                            <td className="px-6 py-4 font-bold text-slate-900 font-mono">
+                              {req.codigo}
+                            </td>
+                            <td className="px-6 py-4 text-slate-500 font-medium">
+                              {formattedDate}
+                            </td>
+                            <td className="px-6 py-4 font-semibold text-slate-700">
+                              {solicitanteName}
+                            </td>
+                            <td className="px-6 py-4 text-slate-600">
+                              {req.sedes?.nombre}
+                              <span className="text-[10px] text-slate-400 block">{req.sedes?.clientes?.razon_social}</span>
+                            </td>
+                            <td className="px-6 py-4 text-center">
+                              {req.apoyo_extraordinario ? (
+                                <span className="px-1.5 py-0.5 bg-rose-50 text-rose-700 rounded font-extrabold text-[9px] uppercase">Sí</span>
+                              ) : (
+                                <span className="text-slate-400 text-[11px]">—</span>
+                              )}
+                            </td>
+                            <td className="px-6 py-4 text-center">
+                              <div className="flex flex-col items-center gap-1">
+                                <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${statusColors[req.estado] || "bg-slate-100 text-slate-800"}`}>
+                                  {req.estado === "Pendiente Aprobacion" ? "Pendiente Aprobación" : req.estado}
+                                </span>
+                                {req.estado === "Entregado Incompleto" && req.notas_entrega_incompleta && (
+                                  <span className="text-[9px] text-purple-700 font-bold block max-w-[150px] truncate italic" title={req.notas_entrega_incompleta}>
+                                    Falta: {req.notas_entrega_incompleta}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-6 py-4 text-right">
+                              <div className="flex items-center justify-end gap-2">
+                                {canSend && (
+                                  <button
+                                    onClick={() => handleSendRequest(req.id)}
+                                    className="inline-flex items-center gap-1 bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100 font-bold py-1 px-2.5 rounded text-[11px] transition-all"
+                                  >
+                                    <Send className="w-3 h-3" />
+                                    Enviar
+                                  </button>
+                                )}
+                                {canReceive && (
+                                  <>
+                                    <button
+                                      onClick={() => handleMarkFullyDelivered(req.id)}
+                                      className="inline-flex items-center gap-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 font-bold py-1 px-2.5 rounded text-[11px] transition-all"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      Recibido
+                                    </button>
+                                    <button
+                                      onClick={() => {
+                                        setCameFromDetail(false);
+                                        handleOpenMarkIncomplete(req);
+                                      }}
+                                      className="inline-flex items-center gap-0.5 bg-amber-50 border border-amber-200 text-amber-700 hover:bg-amber-100 font-bold py-1 px-2.5 rounded text-[11px] transition-all"
+                                    >
+                                      <AlertCircle className="w-3 h-3" />
+                                      Incompleto
+                                    </button>
+                                  </>
+                                )}
+                                {canComplete && (
+                                  <button
+                                    onClick={() => {
+                                      setCameFromDetail(false);
+                                      handleOpenCompleteDelivery(req);
+                                    }}
+                                    className="inline-flex items-center gap-0.5 bg-emerald-50 border border-emerald-255 text-emerald-700 hover:bg-emerald-100 font-bold py-1 px-2.5 rounded text-[11px] transition-all animate-pulse"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    Completar
+                                  </button>
+                                )}
+                                {role !== "gerencia" && (
+                                  <button
+                                    onClick={() => handleDuplicateRequisition(req)}
+                                    className="inline-flex items-center gap-1 bg-slate-50 border border-slate-200 hover:border-blue-300 hover:bg-blue-50 text-slate-700 hover:text-blue-700 font-bold py-1 px-2 rounded text-[11px] transition-all shadow-2xs"
+                                    title="Crear un nuevo requerimiento basado en este"
+                                  >
+                                    <Copy className="w-3 h-3 text-blue-600" />
+                                    Replicar
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() => handleOpenDetails(req)}
+                                  className="inline-flex items-center gap-1 text-slate-600 hover:text-blue-600 font-bold py-1 px-2 hover:underline"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                  Ver Detalles
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="md:hidden divide-y divide-slate-100">
                   {filteredRequerimientos.map((req) => {
                     const statusColors: Record<string, string> = {
-                      Borrador: "bg-slate-100 text-slate-700",
-                      "Pendiente Aprobacion": "bg-amber-100 text-amber-800",
-                      Aprobado: "bg-blue-100 text-blue-800",
-                      Enviado: "bg-purple-150 text-purple-800",
-                      Entregado: "bg-emerald-100 text-emerald-800",
-                      "Entregado Incompleto": "bg-fuchsia-100 text-fuchsia-800",
-                      Rechazado: "bg-red-100 text-red-800",
+                      Borrador: "bg-slate-100 text-slate-700", "Pendiente Aprobacion": "bg-amber-100 text-amber-800",
+                      Aprobado: "bg-blue-100 text-blue-800", Enviado: "bg-purple-100 text-purple-800",
+                      Entregado: "bg-emerald-100 text-emerald-800", "Entregado Incompleto": "bg-fuchsia-100 text-fuchsia-800", Rechazado: "bg-red-100 text-red-800",
                     };
-
-                    const solicitanteName = req.usuarios 
-                      ? `${req.usuarios.nombres} ${req.usuarios.apellidos}`
-                      : "Sistema";
-
-                    const rawDate = new Date(req.fecha_solicitud);
-                    const formattedDate = !isNaN(rawDate.getTime()) 
-                      ? rawDate.toLocaleDateString("es-PE", { day: '2-digit', month: '2-digit', year: 'numeric' })
-                      : "—";
-
                     const canSend = req.estado === "Aprobado" && (role === "admin" || role === "logistica" || role === "almacen") && role !== "gerencia";
                     const canReceive = req.estado === "Enviado" && (role === "admin" || role === "logistica" || role === "almacen" || (user && req.usuario_solicitante_id === user.id)) && role !== "gerencia";
                     const canComplete = req.estado === "Entregado Incompleto" && (role === "admin" || (user && req.usuario_solicitante_id === user.id)) && role !== "gerencia";
-
-                    return (
-                      <tr key={req.id} className="hover:bg-slate-50/50 transition-colors">
-                        <td className="px-6 py-4 font-bold text-slate-900 font-mono">
-                          {req.codigo}
-                        </td>
-                        <td className="px-6 py-4 text-slate-500 font-medium">
-                          {formattedDate}
-                        </td>
-                        <td className="px-6 py-4 font-semibold text-slate-700">
-                          {solicitanteName}
-                        </td>
-                        <td className="px-6 py-4 text-slate-600">
-                          {req.sedes?.nombre} 
-                          <span className="text-[10px] text-slate-400 block">{req.sedes?.clientes?.razon_social}</span>
-                        </td>
-                        <td className="px-6 py-4 text-center">
-                          {req.apoyo_extraordinario ? (
-                            <span className="px-1.5 py-0.5 bg-rose-50 text-rose-700 rounded font-extrabold text-[9px] uppercase">Sí</span>
-                          ) : (
-                            <span className="text-slate-400 text-[11px]">—</span>
-                          )}
-                        </td>
-                        <td className="px-6 py-4 text-center">
-                          <div className="flex flex-col items-center gap-1">
-                            <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${statusColors[req.estado] || "bg-slate-100 text-slate-800"}`}>
-                              {req.estado === "Pendiente Aprobacion" ? "Pendiente Aprobación" : req.estado}
-                            </span>
-                            {req.estado === "Entregado Incompleto" && req.notas_entrega_incompleta && (
-                              <span className="text-[9px] text-purple-700 font-bold block max-w-[150px] truncate italic" title={req.notas_entrega_incompleta}>
-                                Falta: {req.notas_entrega_incompleta}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-6 py-4 text-right">
-                          <div className="flex items-center justify-end gap-2">
-                            {canSend && (
-                              <button
-                                onClick={() => handleSendRequest(req.id)}
-                                className="inline-flex items-center gap-1 bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100 font-bold py-1 px-2.5 rounded text-[11px] transition-all"
-                              >
-                                <Send className="w-3 h-3" />
-                                Enviar
-                              </button>
-                            )}
-                            {canReceive && (
-                              <>
-                                <button
-                                  onClick={() => handleMarkFullyDelivered(req.id)}
-                                  className="inline-flex items-center gap-0.5 bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-100 font-bold py-1 px-2.5 rounded text-[11px] transition-all"
-                                >
-                                  <Check className="w-3 h-3" />
-                                  Recibido
-                                </button>
-                                <button
-                                  onClick={() => {
-                                    setCameFromDetail(false);
-                                    handleOpenMarkIncomplete(req);
-                                  }}
-                                  className="inline-flex items-center gap-0.5 bg-amber-50 border border-amber-200 text-amber-700 hover:bg-amber-100 font-bold py-1 px-2.5 rounded text-[11px] transition-all"
-                                >
-                                  <AlertCircle className="w-3 h-3" />
-                                  Incompleto
-                                </button>
-                              </>
-                            )}
-                            {canComplete && (
-                              <button
-                                onClick={() => {
-                                  setCameFromDetail(false);
-                                  handleOpenCompleteDelivery(req);
-                                }}
-                                className="inline-flex items-center gap-0.5 bg-emerald-50 border border-emerald-255 text-emerald-700 hover:bg-emerald-100 font-bold py-1 px-2.5 rounded text-[11px] transition-all animate-pulse"
-                              >
-                                <Check className="w-3 h-3" />
-                                Completar
-                              </button>
-                            )}
-                            {role !== "gerencia" && (
-                              <button
-                                onClick={() => handleDuplicateRequisition(req)}
-                                className="inline-flex items-center gap-1 bg-slate-50 border border-slate-200 hover:border-blue-300 hover:bg-blue-50 text-slate-700 hover:text-blue-700 font-bold py-1 px-2 rounded text-[11px] transition-all shadow-2xs"
-                                title="Crear un nuevo requerimiento basado en este"
-                              >
-                                <Copy className="w-3 h-3 text-blue-600" />
-                                Replicar
-                              </button>
-                            )}
-                            <button
-                              onClick={() => handleOpenDetails(req)}
-                              className="inline-flex items-center gap-1 text-slate-600 hover:text-blue-600 font-bold py-1 px-2 hover:underline"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              Ver Detalles
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
+                    const canEditDraft = req.estado === "Borrador" && !!user && req.usuario_solicitante_id === user.id && role !== "gerencia";
+                    const date = new Date(req.fecha_solicitud).toLocaleDateString("es-PE");
+                    return <article key={req.id} className="p-4 space-y-3 bg-white">
+                      <div className="flex items-start justify-between gap-3">
+                        <div><p className="font-mono font-extrabold text-slate-900">{req.codigo}</p><p className="text-xs text-slate-500 mt-1">{date} · {req.sedes?.nombre}</p></div>
+                        <span className={`shrink-0 px-2 py-1 rounded-full text-[10px] font-bold uppercase text-center ${statusColors[req.estado] || "bg-slate-100 text-slate-800"}`}>{req.estado === "Pendiente Aprobacion" ? "Pendiente" : req.estado}</span>
+                      </div>
+                      <p className="text-xs text-slate-600"><span className="font-semibold">Solicitante:</span> {req.usuarios ? `${req.usuarios.nombres} ${req.usuarios.apellidos}` : "Sistema"}</p>
+                      {req.estado === "Entregado Incompleto" && req.notas_entrega_incompleta && <p className="text-xs text-purple-700 bg-purple-50 rounded-lg p-2">Pendiente: {req.notas_entrega_incompleta}</p>}
+                      <div className="grid grid-cols-2 gap-2">
+                        <button onClick={() => handleOpenDetails(req)} className="min-h-11 rounded-lg border border-slate-200 text-xs font-bold text-slate-700">Ver detalle</button>
+                        {role !== "gerencia" && <button onClick={() => handleDuplicateRequisition(req)} className="min-h-11 rounded-lg border border-blue-200 bg-blue-50/50 text-blue-700 text-xs font-bold flex items-center justify-center gap-1"><Copy className="w-3.5 h-3.5" />Replicar</button>}
+                        {canEditDraft && <button onClick={() => handleEditDraft(req)} className="min-h-11 rounded-lg bg-blue-600 text-white text-xs font-bold">Editar borrador</button>}
+                        {canSend && <button onClick={() => handleSendRequest(req.id)} className="min-h-11 rounded-lg bg-blue-600 text-white text-xs font-bold">Enviar</button>}
+                        {canReceive && <button onClick={() => handleMarkFullyDelivered(req.id)} className="min-h-11 rounded-lg bg-emerald-600 text-white text-xs font-bold">Confirmar recibido</button>}
+                        {canReceive && <button onClick={() => { setCameFromDetail(false); handleOpenMarkIncomplete(req); }} className="min-h-11 rounded-lg border border-amber-300 text-amber-700 text-xs font-bold">Recepción parcial</button>}
+                        {canComplete && <button onClick={() => { setCameFromDetail(false); handleOpenCompleteDelivery(req); }} className="min-h-11 rounded-lg bg-emerald-600 text-white text-xs font-bold">Completar entrega</button>}
+                      </div>
+                    </article>;
                   })}
-                </tbody>
-              </table>
-              </div>
-              <div className="md:hidden divide-y divide-slate-100">
-                {filteredRequerimientos.map((req) => {
-                  const statusColors: Record<string, string> = {
-                    Borrador: "bg-slate-100 text-slate-700", "Pendiente Aprobacion": "bg-amber-100 text-amber-800",
-                    Aprobado: "bg-blue-100 text-blue-800", Enviado: "bg-purple-100 text-purple-800",
-                    Entregado: "bg-emerald-100 text-emerald-800", "Entregado Incompleto": "bg-fuchsia-100 text-fuchsia-800", Rechazado: "bg-red-100 text-red-800",
-                  };
-                  const canSend = req.estado === "Aprobado" && (role === "admin" || role === "logistica" || role === "almacen") && role !== "gerencia";
-                  const canReceive = req.estado === "Enviado" && (role === "admin" || role === "logistica" || role === "almacen" || (user && req.usuario_solicitante_id === user.id)) && role !== "gerencia";
-                  const canComplete = req.estado === "Entregado Incompleto" && (role === "admin" || (user && req.usuario_solicitante_id === user.id)) && role !== "gerencia";
-                  const canEditDraft = req.estado === "Borrador" && !!user && req.usuario_solicitante_id === user.id && role !== "gerencia";
-                  const date = new Date(req.fecha_solicitud).toLocaleDateString("es-PE");
-                  return <article key={req.id} className="p-4 space-y-3 bg-white">
-                    <div className="flex items-start justify-between gap-3">
-                      <div><p className="font-mono font-extrabold text-slate-900">{req.codigo}</p><p className="text-xs text-slate-500 mt-1">{date} · {req.sedes?.nombre}</p></div>
-                      <span className={`shrink-0 px-2 py-1 rounded-full text-[10px] font-bold uppercase text-center ${statusColors[req.estado] || "bg-slate-100 text-slate-800"}`}>{req.estado === "Pendiente Aprobacion" ? "Pendiente" : req.estado}</span>
-                    </div>
-                    <p className="text-xs text-slate-600"><span className="font-semibold">Solicitante:</span> {req.usuarios ? `${req.usuarios.nombres} ${req.usuarios.apellidos}` : "Sistema"}</p>
-                    {req.estado === "Entregado Incompleto" && req.notas_entrega_incompleta && <p className="text-xs text-purple-700 bg-purple-50 rounded-lg p-2">Pendiente: {req.notas_entrega_incompleta}</p>}
-                    <div className="grid grid-cols-2 gap-2">
-                      <button onClick={() => handleOpenDetails(req)} className="min-h-11 rounded-lg border border-slate-200 text-xs font-bold text-slate-700">Ver detalle</button>
-                      {role !== "gerencia" && <button onClick={() => handleDuplicateRequisition(req)} className="min-h-11 rounded-lg border border-blue-200 bg-blue-50/50 text-blue-700 text-xs font-bold flex items-center justify-center gap-1"><Copy className="w-3.5 h-3.5"/>Replicar</button>}
-                      {canEditDraft && <button onClick={() => handleEditDraft(req)} className="min-h-11 rounded-lg bg-blue-600 text-white text-xs font-bold">Editar borrador</button>}
-                      {canSend && <button onClick={() => handleSendRequest(req.id)} className="min-h-11 rounded-lg bg-blue-600 text-white text-xs font-bold">Enviar</button>}
-                      {canReceive && <button onClick={() => handleMarkFullyDelivered(req.id)} className="min-h-11 rounded-lg bg-emerald-600 text-white text-xs font-bold">Confirmar recibido</button>}
-                      {canReceive && <button onClick={() => { setCameFromDetail(false); handleOpenMarkIncomplete(req); }} className="min-h-11 rounded-lg border border-amber-300 text-amber-700 text-xs font-bold">Recepción parcial</button>}
-                      {canComplete && <button onClick={() => { setCameFromDetail(false); handleOpenCompleteDelivery(req); }} className="min-h-11 rounded-lg bg-emerald-600 text-white text-xs font-bold">Completar entrega</button>}
-                    </div>
-                  </article>;
-                })}
-              </div>
+                </div>
               </>
             )}
           </div>
@@ -2705,16 +3115,49 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
     const canReceive = selectedReq.estado === "Enviado" && (role === "admin" || role === "logistica" || role === "almacen" || (user && selectedReq.usuario_solicitante_id === user.id)) && role !== "gerencia";
     const canComplete = selectedReq.estado === "Entregado Incompleto" && (role === "admin" || (user && selectedReq.usuario_solicitante_id === user.id)) && role !== "gerencia";
     const canAdminChangeProduct = role === "admin" && ["Pendiente Aprobacion", "Aprobado", "Enviado"].includes(selectedReq.estado);
-    
-    // Check if role is authorized to see pricing and budgets
-    const canSeePrices = role === "admin" || role === "logistica" || role === "almacen" || role === "gerencia";
 
-    // Calculate total approved cost (qty_approved * price)
-    const totalCost = reqDetails.reduce((sum, det) => {
-      const qty = det.cantidad_aprobada !== undefined ? det.cantidad_aprobada : det.cantidad_solicitada;
-      const price = parseFloat(det.productos?.precio_unitario) || 0;
-      return sum + (qty * price);
-    }, 0);
+    // Check if role is authorized to see pricing and budgets
+    const canSeePrices = canViewFinancialData(role);
+    const canEditPricesOnApprove = canApprove && pricingSchemaAvailable && canEditFinancialData(role);
+
+    // Calculate total approved cost (Sin IGV & Con IGV) from interactive edits or frozen historical snapshot
+    const { totalCostSinIgv, totalCostConIgv } = reqDetails.reduce(
+      (acc, det) => {
+        const qty = canApprove
+          ? edits[det.id]?.cantidad_aprobada ?? det.cantidad_solicitada
+          : det.cantidad_aprobada !== undefined
+            ? det.cantidad_aprobada
+            : det.cantidad_solicitada;
+
+        if (canEditPricesOnApprove && pricingEdits[det.id]) {
+          const pEdit = pricingEdits[det.id];
+          const pNum = parseFloat(pEdit.precio_unitario_origen || "0") || 0;
+          const norm = calculateNormalizedPrices(pNum, pEdit.incluye_igv !== false, DEFAULT_IGV_RATE);
+          acc.totalCostSinIgv += qty * norm.precioSinIgv;
+          acc.totalCostConIgv += qty * norm.precioConIgv;
+        } else if (det.precio_unitario_con_igv != null || det.precio_unitario_sin_igv != null) {
+          const pSin =
+            det.precio_unitario_sin_igv != null
+              ? Number(det.precio_unitario_sin_igv)
+              : Number(det.precio_unitario_con_igv || 0) / (1 + DEFAULT_IGV_RATE);
+          const pCon =
+            det.precio_unitario_con_igv != null
+              ? Number(det.precio_unitario_con_igv)
+              : Number(det.precio_unitario_sin_igv || 0) * (1 + DEFAULT_IGV_RATE);
+          acc.totalCostSinIgv += qty * pSin;
+          acc.totalCostConIgv += qty * pCon;
+        } else {
+          const legacyPrice = parseFloat(det.productos?.precio_unitario) || 0;
+          acc.totalCostConIgv += qty * legacyPrice;
+          acc.totalCostSinIgv += qty * (legacyPrice / (1 + DEFAULT_IGV_RATE));
+        }
+        return acc;
+      },
+      { totalCostSinIgv: 0, totalCostConIgv: 0 }
+    );
+    const totalCost = totalCostConIgv;
+    const sedePresupuestoNum = selectedReq.sedes?.presupuesto ? parseFloat(selectedReq.sedes.presupuesto) : 0;
+    const budgetUsagePct = sedePresupuestoNum > 0 ? (totalCostConIgv / sedePresupuestoNum) * 100 : 0;
 
     return (
       <div className="flex flex-col h-full space-y-4 animate-fade-in overflow-y-auto pr-1">
@@ -2753,6 +3196,18 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
               >
                 <Copy className="w-4 h-4 text-blue-600" />
                 Replicar
+              </button>
+            )}
+
+            {/* Resumen por Proveedor (OC) button */}
+            {canSeePrices && reqDetails.length > 0 && (
+              <button
+                onClick={() => setIsResumenProvModalOpen(true)}
+                className="inline-flex items-center gap-1.5 border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold py-2 px-3.5 rounded-lg text-xs shadow-sm transition-colors cursor-pointer"
+                title="Ver y exportar el pedido agrupado por proveedor"
+              >
+                <Building2 className="w-4 h-4 text-indigo-600" />
+                Resumen Proveedores
               </button>
             )}
 
@@ -2867,64 +3322,114 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
           </div>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-8 space-y-6">
-            <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
-              <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider pb-2 border-b border-slate-100">
-                Información General
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                <div>
-                  <span className="text-slate-400 block font-semibold mb-1 uppercase tracking-wide text-[9px]">Unidad / Cliente</span>
-                  <span className="font-bold text-slate-800 text-sm">
-                    {selectedReq.sedes?.nombre} - {selectedReq.sedes?.clientes?.razon_social}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 block font-semibold mb-1 uppercase tracking-wide text-[9px]">Supervisor Solicitante</span>
-                  <span className="font-bold text-slate-800 text-sm">
-                    {selectedReq.usuarios ? `${selectedReq.usuarios.nombres} ${selectedReq.usuarios.apellidos}` : "Sistema"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 block font-semibold mb-1 uppercase tracking-wide text-[9px]">Lugar de Despacho</span>
-                  <span className="font-bold text-slate-800 text-xs block">
-                    {selectedReq.lugar_despacho || selectedReq.sedes?.direccion || "Dirección de la sede principal"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 block font-semibold mb-1 uppercase tracking-wide text-[9px]">Horario de Atención</span>
-                  <span className="font-bold text-slate-800 text-xs block">
-                    {selectedReq.horario_atencion || "No especificado"}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 block font-semibold mb-1 uppercase tracking-wide text-[9px]">Personal / Teléfono de Contacto</span>
-                  <span className="font-bold text-slate-800 text-xs block">
-                    {selectedReq.personal_contacto ? `${selectedReq.personal_contacto} ${selectedReq.numero_contacto ? `(${selectedReq.numero_contacto})` : ''}` : (selectedReq.numero_contacto || "No especificado")}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-400 block font-semibold mb-1 uppercase tracking-wide text-[9px]">Apoyo Extraordinario</span>
-                  <span className="font-bold text-slate-800 text-sm">{selectedReq.apoyo_extraordinario ? "Sí (Otra Unidad)" : "No"}</span>
-                </div>
+        {/* Fila superior: Información General + Progreso del Pedido compacto */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          <div className="lg:col-span-8 bg-white rounded-xl border border-slate-200 shadow-sm p-4 sm:p-5 space-y-3">
+            <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider pb-2 border-b border-slate-100">
+              Información General
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3.5 text-xs">
+              <div>
+                <span className="text-slate-400 block font-semibold mb-0.5 uppercase tracking-wide text-[9px]">Unidad / Cliente</span>
+                <span className="font-bold text-slate-800 text-xs sm:text-sm">
+                  {selectedReq.sedes?.nombre} - {selectedReq.sedes?.clientes?.razon_social}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400 block font-semibold mb-0.5 uppercase tracking-wide text-[9px]">Supervisor Solicitante</span>
+                <span className="font-bold text-slate-800 text-xs sm:text-sm">
+                  {selectedReq.usuarios ? `${selectedReq.usuarios.nombres} ${selectedReq.usuarios.apellidos}` : "Sistema"}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400 block font-semibold mb-0.5 uppercase tracking-wide text-[9px]">Apoyo Extraordinario</span>
+                <span className="font-bold text-slate-800 text-xs sm:text-sm">{selectedReq.apoyo_extraordinario ? "Sí (Otra Unidad)" : "No"}</span>
+              </div>
+              <div className="sm:col-span-2 xl:col-span-1">
+                <span className="text-slate-400 block font-semibold mb-0.5 uppercase tracking-wide text-[9px]">Lugar de Despacho</span>
+                <span className="font-bold text-slate-800 text-xs block">
+                  {selectedReq.lugar_despacho || selectedReq.sedes?.direccion || "Dirección de la sede principal"}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400 block font-semibold mb-0.5 uppercase tracking-wide text-[9px]">Horario de Atención</span>
+                <span className="font-bold text-slate-800 text-xs block">
+                  {selectedReq.horario_atencion || "No especificado"}
+                </span>
+              </div>
+              <div>
+                <span className="text-slate-400 block font-semibold mb-0.5 uppercase tracking-wide text-[9px]">Personal / Teléfono de Contacto</span>
+                <span className="font-bold text-slate-800 text-xs block">
+                  {selectedReq.personal_contacto ? `${selectedReq.personal_contacto} ${selectedReq.numero_contacto ? `(${selectedReq.numero_contacto})` : ''}` : (selectedReq.numero_contacto || "No especificado")}
+                </span>
               </div>
             </div>
+          </div>
 
-            <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
-              <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider pb-2 border-b border-slate-100">
-                Items Solicitados
+          <div className="lg:col-span-4 bg-white rounded-xl border border-slate-200 shadow-sm p-4 space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                Progreso del Pedido
               </h3>
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse min-w-[600px]">
-                  <thead>
+              <span className="font-mono text-[9px] font-bold bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">
+                {selectedReq.codigo}
+              </span>
+            </div>
+
+            <div className="relative pl-5 border-l border-slate-200 ml-2 py-0.5 space-y-2.5">
+              {timeline.map((step, idx) => {
+                const hasDate = step.date;
+                const formattedStepDate = hasDate
+                  ? new Date(step.date).toLocaleString("es-PE", { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+                  : "";
+
+                return (
+                  <div key={idx} className="relative">
+                    <span className={`absolute -left-[25px] top-0.5 w-3.5 h-3.5 rounded-full border-2 bg-white flex items-center justify-center transition-all ${step.completed ? "border-blue-600" : "border-slate-200"}`}>
+                      {step.completed && <span className="w-1.5 h-1.5 bg-blue-600 rounded-full" />}
+                    </span>
+
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+                      <span className={`text-[11px] font-bold ${step.completed ? "text-slate-800" : "text-slate-400"}`}>
+                        {step.name} {step.stateText ? `(${step.stateText})` : ""}
+                      </span>
+                      {step.completed && formattedStepDate && (
+                        <span className="text-[10px] font-mono text-slate-400">{formattedStepDate}</span>
+                      )}
+                    </div>
+                    {step.completed && step.actor && (
+                      <span className="text-[10px] text-slate-500 block leading-tight">
+                        Por: <strong className="text-slate-650">{step.actor}</strong>
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Fila inferior: Items Solicitados a ancho completo (100%) */}
+        <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+            <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+              Items Solicitados ({reqDetails.length})
+            </h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
                     <tr className="border-b border-slate-200 text-[10px] font-bold text-slate-400 uppercase tracking-widest bg-slate-50/50">
                       <th className="px-4 py-3">Producto</th>
                       <th className="px-4 py-3">Asignación Colaborador</th>
                       <th className="px-4 py-3 text-center">Talla</th>
                       <th className="px-4 py-3 text-center">Cant. Solicitada</th>
                       <th className="px-4 py-3 text-center">Cant. Aprobada</th>
-                      {canSeePrices && <th className="px-4 py-3 text-center">Costo (Aprobado)</th>}
+                      {canSeePrices && (
+                        <th className="px-4 py-3 min-w-[260px]">
+                          {canEditPricesOnApprove ? "Proveedor, Tarifa e IGV" : "Proveedor y Costo Histórico"}
+                        </th>
+                      )}
                       <th className="px-4 py-3">Observación / Motivo Mod.</th>
                       {canAdminChangeProduct && <th className="px-4 py-3 text-center">Acción</th>}
                     </tr>
@@ -2998,9 +3503,226 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                               )}
                             </td>
                             {canSeePrices && (
-                              <td className="px-4 py-3 text-center font-mono text-slate-500">
-                                <span className="block text-[10px]">P.U. S/ {(parseFloat(det.productos?.precio_unitario) || 0).toFixed(2)}</span>
-                                <span className="font-bold text-slate-800">S/ {(currentApproved * (parseFloat(det.productos?.precio_unitario) || 0)).toFixed(2)}</span>
+                              <td className="px-4 py-3 align-top">
+                                {canEditPricesOnApprove ? (
+                                  (() => {
+                                    const pEdit = pricingEdits[det.id] || {
+                                      proveedor_id: "",
+                                      producto_proveedor_id: null,
+                                      nombre_producto_proveedor: productName,
+                                      precio_unitario_origen: "",
+                                      incluye_igv: true,
+                                      motivo_precio: "",
+                                      remember_rule: true,
+                                      remember_scope: "PRODUCTO" as const,
+                                      tariff_existed: false,
+                                      tariff_original_price: null,
+                                      tariff_original_igv: null,
+                                      tariff_original_name: null,
+                                    };
+                                    const prodTariffs = detailProductTariffs.filter(
+                                      (t) => t.producto_id === det.producto_id
+                                    );
+                                    const pNum = parseFloat(pEdit.precio_unitario_origen || "0") || 0;
+                                    const norm = calculateNormalizedPrices(
+                                      pNum,
+                                      pEdit.incluye_igv !== false,
+                                      DEFAULT_IGV_RATE
+                                    );
+                                    const changed = isPricingChanged(det.id);
+                                    const missingRequired =
+                                      selectedReq.tipo_solicitud === "Materiales_y_EPP" &&
+                                      currentApproved > 0 &&
+                                      (!pEdit.proveedor_id || pNum <= 0);
+
+                                    return (
+                                      <div
+                                        className={`space-y-1.5 p-2 rounded-lg border ${missingRequired
+                                          ? "border-amber-300 bg-amber-50/40"
+                                          : "border-slate-200 bg-slate-50/60"
+                                          }`}
+                                      >
+                                        <ProveedorSearchSelect
+                                          value={pEdit.proveedor_id}
+                                          placeholder="Buscar proveedor (nombre o RUC)..."
+                                          options={allProveedores.map((pr) => {
+                                            const tariff = prodTariffs.find(
+                                              (t) => t.proveedor_id === pr.id
+                                            );
+                                            return {
+                                              id: pr.id,
+                                              ruc: pr.ruc,
+                                              razon_social: pr.razon_social,
+                                              isTariffed: !!tariff,
+                                              tariffLabel: tariff
+                                                ? `${formatCurrencyPEN(tariff.precio_con_igv)} c/IGV`
+                                                : null,
+                                            };
+                                          })}
+                                          onChange={(nextProvId) =>
+                                            handlePricingSupplierChange(det, nextProvId)
+                                          }
+                                          onQuickCreate={(initialName) =>
+                                            setQuickCreateProvContext({ det, initialName })
+                                          }
+                                        />
+
+                                        <input
+                                          type="text"
+                                          placeholder="Nombre comercial en proveedor..."
+                                          value={pEdit.nombre_producto_proveedor}
+                                          onChange={(e) =>
+                                            handlePricingFieldChange(
+                                              det.id,
+                                              "nombre_producto_proveedor",
+                                              e.target.value
+                                            )
+                                          }
+                                          className="w-full px-2 py-1 border border-slate-200 rounded text-[10px] bg-white text-slate-700"
+                                        />
+
+                                        <div className="grid grid-cols-2 gap-1.5">
+                                          <input
+                                            type="number"
+                                            step="0.01"
+                                            min="0"
+                                            placeholder="Precio S/"
+                                            value={pEdit.precio_unitario_origen}
+                                            onChange={(e) =>
+                                              handlePricingFieldChange(
+                                                det.id,
+                                                "precio_unitario_origen",
+                                                e.target.value
+                                              )
+                                            }
+                                            className="w-full px-2 py-1 border border-slate-200 rounded text-[11px] bg-white font-bold text-slate-900"
+                                          />
+                                          <select
+                                            value={pEdit.incluye_igv ? "SI" : "NO"}
+                                            onChange={(e) =>
+                                              handlePricingFieldChange(
+                                                det.id,
+                                                "incluye_igv",
+                                                e.target.value === "SI"
+                                              )
+                                            }
+                                            className="w-full px-1.5 py-1 border border-slate-200 rounded text-[10px] bg-white font-bold text-slate-700"
+                                          >
+                                            <option value="SI">Inc. IGV</option>
+                                            <option value="NO">+ IGV (18%)</option>
+                                          </select>
+                                        </div>
+
+                                        {pNum > 0 && (
+                                          <div className="flex items-center justify-between text-[10px] pt-0.5 text-slate-500">
+                                            <span>Sin IGV: {formatCurrencyPEN(currentApproved * norm.precioSinIgv)}</span>
+                                            <span className="font-extrabold text-indigo-700">
+                                              c/IGV: {formatCurrencyPEN(currentApproved * norm.precioConIgv)}
+                                            </span>
+                                          </div>
+                                        )}
+
+                                        {changed && pEdit.proveedor_id && pNum > 0 && (
+                                          <input
+                                            type="text"
+                                            placeholder={
+                                              pEdit.tariff_existed
+                                                ? "Motivo cambio de precio (auditoría)..."
+                                                : "Nota de alta de tarifa (opcional)..."
+                                            }
+                                            value={pEdit.motivo_precio}
+                                            onChange={(e) =>
+                                              handlePricingFieldChange(det.id, "motivo_precio", e.target.value)
+                                            }
+                                            className="w-full px-2 py-1 border border-indigo-200 bg-indigo-50/40 rounded text-[10px] text-slate-700"
+                                          />
+                                        )}
+
+                                        {pEdit.proveedor_id && (
+                                          <div className="flex items-center justify-between gap-1 pt-0.5">
+                                            <label className="inline-flex items-center gap-1 text-[10px] text-slate-600 font-semibold cursor-pointer">
+                                              <input
+                                                type="checkbox"
+                                                checked={pEdit.remember_rule}
+                                                onChange={(e) =>
+                                                  handlePricingFieldChange(
+                                                    det.id,
+                                                    "remember_rule",
+                                                    e.target.checked
+                                                  )
+                                                }
+                                                className="rounded border-slate-300 text-indigo-600"
+                                              />
+                                              Recordar p/ cliente
+                                            </label>
+                                            {pEdit.remember_rule && (
+                                              <select
+                                                value={pEdit.remember_scope}
+                                                onChange={(e) =>
+                                                  handlePricingFieldChange(
+                                                    det.id,
+                                                    "remember_scope",
+                                                    e.target.value
+                                                  )
+                                                }
+                                                className="px-1.5 py-0.5 border border-slate-200 rounded text-[9px] bg-white font-bold text-indigo-700"
+                                              >
+                                                <option value="PRODUCTO">Solo producto</option>
+                                                <option value="CATEGORIA">Toda categoría</option>
+                                              </select>
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })()
+                                ) : (
+                                  (() => {
+                                    const hasSnapshot =
+                                      det.precio_unitario_con_igv != null ||
+                                      det.precio_unitario_sin_igv != null;
+                                    const pCon = hasSnapshot
+                                      ? Number(det.precio_unitario_con_igv || 0)
+                                      : parseFloat(det.productos?.precio_unitario) || 0;
+                                    const pSin = hasSnapshot
+                                      ? Number(det.precio_unitario_sin_igv || 0)
+                                      : pCon / (1 + DEFAULT_IGV_RATE);
+                                    const effQty =
+                                      det.cantidad_aprobada !== undefined
+                                        ? det.cantidad_aprobada
+                                        : det.cantidad_solicitada;
+
+                                    return (
+                                      <div className="space-y-0.5 text-[11px]">
+                                        <div className="font-bold text-slate-800">
+                                          {det.proveedores?.razon_social || (
+                                            <span className="text-slate-400 italic font-normal">
+                                              Sin proveedor
+                                            </span>
+                                          )}
+                                        </div>
+                                        {det.nombre_producto_proveedor &&
+                                          det.nombre_producto_proveedor !== productName && (
+                                            <div className="text-[10px] text-indigo-600 font-medium">
+                                              Prov: {det.nombre_producto_proveedor}
+                                            </div>
+                                          )}
+                                        <div className="font-mono text-[10px] text-slate-500">
+                                          P.U. {formatCurrencyPEN(pCon)}{" "}
+                                          <span className="text-[9px]">
+                                            ({hasSnapshot ? (det.incluye_igv ? "Inc. IGV" : "+IGV") : "Ref."})
+                                          </span>
+                                        </div>
+                                        <div className="font-mono text-[11px] font-extrabold text-slate-900">
+                                          {formatCurrencyPEN(effQty * pCon)}{" "}
+                                          <span className="text-[9px] font-normal text-slate-400">
+                                            (Base {formatCurrencyPEN(effQty * pSin)})
+                                          </span>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()
+                                )}
                               </td>
                             )}
                             <td className="px-4 py-3">
@@ -3045,73 +3767,74 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                 </table>
               </div>
 
-              {/* Cost and Budget Info row (Hidden from unauthorized supervisors/rrhh roles) */}
+              {/* Cost and Budget Info row (Hidden from unauthorized supervisors/rrhh/almacen roles) */}
               {canSeePrices && (
-                <div className="border-t border-slate-100 pt-4 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs font-semibold">
-                  <div>
-                    <span className="text-slate-400 uppercase tracking-widest block text-[9px] font-bold">Presupuesto de la Unidad</span>
-                    <span className="text-slate-650 font-extrabold text-sm">
-                      {selectedReq.sedes?.presupuesto 
-                        ? `S/ ${parseFloat(selectedReq.sedes.presupuesto).toLocaleString("es-PE", { minimumFractionDigits: 2 })}`
-                        : "S/ 0.00"}
-                    </span>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-slate-400 uppercase tracking-widest block text-[9px] font-bold">Costo Total (Aprobado)</span>
-                    <span className="text-emerald-600 text-lg font-black font-mono">
-                      S/ {totalCost.toLocaleString("es-PE", { minimumFractionDigits: 2 })}
-                    </span>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="lg:col-span-4">
-            <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                  Progreso del Pedido
-                </h3>
-                <span className="font-mono text-[9px] font-bold bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">
-                  {selectedReq.codigo}
-                </span>
-              </div>
-
-              <div className="relative pl-6 border-l border-slate-200 ml-3 py-1 space-y-6">
-                {timeline.map((step, idx) => {
-                  const hasDate = step.date;
-                  const formattedStepDate = hasDate 
-                    ? new Date(step.date).toLocaleString("es-PE", { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
-                    : "";
-
-                  return (
-                    <div key={idx} className="relative">
-                      <span className={`absolute -left-[31px] top-0.5 w-4 h-4 rounded-full border-2 bg-white flex items-center justify-center transition-all ${step.completed ? "border-blue-600" : "border-slate-200"}`}>
-                        {step.completed && <span className="w-1.5 h-1.5 bg-blue-600 rounded-full" />}
+                <div className="border-t border-slate-100 pt-4 space-y-3 text-xs font-semibold">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 items-end">
+                    <div>
+                      <span className="text-slate-400 uppercase tracking-widest block text-[9px] font-bold">
+                        Presupuesto Unidad
                       </span>
-
-                      <div>
-                        <span className={`text-xs font-bold block ${step.completed ? "text-slate-800" : "text-slate-400"}`}>
-                          {step.name} {step.stateText ? `(${step.stateText})` : ""}
+                      <span className="text-slate-700 font-extrabold text-sm">
+                        {formatCurrencyPEN(sedePresupuestoNum)}
+                      </span>
+                    </div>
+                    <div className="sm:text-right">
+                      <span className="text-slate-400 uppercase tracking-widest block text-[9px] font-bold">
+                        Base Sin IGV
+                      </span>
+                      <span className="text-slate-700 font-bold text-sm font-mono">
+                        {formatCurrencyPEN(totalCostSinIgv)}
+                      </span>
+                    </div>
+                    <div className="sm:text-right">
+                      <span className="text-slate-400 uppercase tracking-widest block text-[9px] font-bold">
+                        IGV (18%)
+                      </span>
+                      <span className="text-slate-600 font-bold text-sm font-mono">
+                        {formatCurrencyPEN(totalCostConIgv - totalCostSinIgv)}
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-slate-400 uppercase tracking-widest block text-[9px] font-bold">
+                        Total Con IGV (Aprobado)
+                      </span>
+                      <span className="text-emerald-600 text-lg font-black font-mono">
+                        {formatCurrencyPEN(totalCost)}
+                      </span>
+                    </div>
+                  </div>
+                  {sedePresupuestoNum > 0 && (
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[10px] font-bold text-slate-500">
+                        <span>Consumo respecto al presupuesto de la sede</span>
+                        <span
+                          className={
+                            budgetUsagePct > 100
+                              ? "text-red-600"
+                              : budgetUsagePct >= 80
+                                ? "text-amber-600"
+                                : "text-emerald-600"
+                          }
+                        >
+                          {budgetUsagePct.toFixed(1)}%
                         </span>
-                        {step.completed && (formattedStepDate || step.actor) && (
-                          <div className="text-[10px] text-slate-400 font-medium mt-0.5 space-y-0.5">
-                            {formattedStepDate && <span className="font-mono block">{formattedStepDate}</span>}
-                            {step.actor && (
-                              <span className="text-slate-500 block">
-                                Por: <strong className="text-slate-650">{step.actor}</strong>
-                              </span>
-                            )}
-                          </div>
-                        )}
+                      </div>
+                      <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all ${budgetUsagePct > 100
+                            ? "bg-red-500"
+                            : budgetUsagePct >= 80
+                              ? "bg-amber-500"
+                              : "bg-emerald-500"
+                            }`}
+                          style={{ width: `${Math.min(100, budgetUsagePct)}%` }}
+                        />
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
+                  )}
+                </div>
+              )}
         </div>
       </div>
     );
@@ -3127,10 +3850,10 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
             </span>
             <h1 className="font-heading text-2xl sm:text-3xl font-extrabold text-slate-900 tracking-tight flex items-center gap-2">
               <Plus className="w-8 h-8 text-blue-600" />
-                {editingDraftCode 
-                  ? `Editar Borrador ${editingDraftCode}` 
-                  : replicatedFromCode 
-                  ? `Nuevo Requerimiento (Copia de ${replicatedFromCode})` 
+              {editingDraftCode
+                ? `Editar Borrador ${editingDraftCode}`
+                : replicatedFromCode
+                  ? `Nuevo Requerimiento (Copia de ${replicatedFromCode})`
                   : `Nuevo Requerimiento (${activeTab === "Materiales_y_EPP" ? "Materiales" : "Uniformes y EPP"})`}
             </h1>
           </div>
@@ -3186,7 +3909,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                 <Building className="w-4.5 h-4.5 text-blue-600" />
                 1. Configurar Sede Destino
               </h3>
-              
+
               {role === "supervisor" && (
                 <div className="flex items-center space-x-2 pt-1">
                   <input
@@ -3339,7 +4062,7 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                   <ShoppingCart className="w-4.5 h-4.5 text-blue-600" />
                   2. Cargar Productos
                 </h3>
-                
+
                 {selectedSedeId && activeTab === "Uniformes_Almacen" && (
                   <button
                     type="button"
@@ -3660,13 +4383,12 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
                                   const val = e.target.value;
                                   handleUpdateCartItemAssignment(item.id, val ? Number(val) : null);
                                 }}
-                                className={`w-full max-w-[190px] text-xs p-1.5 border rounded-lg font-medium focus:outline-none focus:ring-1 focus:ring-blue-500 bg-white ${
-                                  item.vinculoLaboralId && !vinculos.some(v => v.id === item.vinculoLaboralId)
-                                    ? "border-amber-300 bg-amber-50/60 text-amber-900 font-bold"
-                                    : item.vinculoLaboralId
+                                className={`w-full max-w-[190px] text-xs p-1.5 border rounded-lg font-medium focus:outline-none focus:ring-1 focus:ring-blue-500 bg-white ${item.vinculoLaboralId && !vinculos.some(v => v.id === item.vinculoLaboralId)
+                                  ? "border-amber-300 bg-amber-50/60 text-amber-900 font-bold"
+                                  : item.vinculoLaboralId
                                     ? "border-slate-250 text-slate-800 font-semibold"
                                     : "border-slate-200 text-slate-400 italic"
-                                }`}
+                                  }`}
                                 title="Cambiar colaborador asignado o pasar a General"
                               >
                                 <option value="">General (Insumo Sede)</option>
@@ -4281,6 +5003,30 @@ export function MisSolicitudes({ defaultTab, lockTab = false }: MisSolicitudesPr
             </div>
           </div>
         </div>
+      )}
+
+      {isResumenProvModalOpen && selectedReq && (
+        <ResumenProveedoresReqModal
+          req={selectedReq}
+          details={reqDetails}
+          onClose={() => setIsResumenProvModalOpen(false)}
+        />
+      )}
+
+      {quickCreateProvContext && (
+        <QuickCreateProveedorModal
+          initialName={quickCreateProvContext.initialName}
+          onClose={() => setQuickCreateProvContext(null)}
+          onCreated={(created) => {
+            setAllProveedores((prev) => {
+              const exists = prev.some((p) => p.id === created.id);
+              const next = exists ? prev : [...prev, created];
+              return next.sort((a, b) => a.razon_social.localeCompare(b.razon_social));
+            });
+            handlePricingSupplierChange(quickCreateProvContext.det, String(created.id));
+            setQuickCreateProvContext(null);
+          }}
+        />
       )}
     </div>
   );

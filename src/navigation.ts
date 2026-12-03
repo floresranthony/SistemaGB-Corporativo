@@ -20,6 +20,8 @@ import {
   Key,
   Database,
   TrendingUp,
+  Wallet,
+  History,
 } from "lucide-react";
 
 export const navigationStructure = [
@@ -31,6 +33,11 @@ export const navigationStructure = [
         name: "Resumen Logístico",
         path: "/dashboards/logistico",
         icon: PieChart,
+      },
+      {
+        name: "Dashboard de Gastos",
+        path: "/dashboards/gastos",
+        icon: Wallet,
       },
       { name: "Resumen RRHH", path: "/dashboards/rrhh", icon: Briefcase },
     ],
@@ -87,6 +94,11 @@ export const navigationStructure = [
         name: "Auditoría de Stock",
         path: "/almacen/auditoria",
         icon: ShieldAlert,
+      },
+      {
+        name: "Auditoría de Precios",
+        path: "/almacen/auditoria-precios",
+        icon: History,
       },
     ],
   },

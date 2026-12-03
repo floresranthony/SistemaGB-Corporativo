@@ -20,13 +20,21 @@ import {
   Info
 } from "lucide-react";
 import * as XLSX from "xlsx";
+import { Building2 } from "lucide-react";
+import { ProductoProveedoresModal, TarifarioExcelModal } from "../components/ProductoProveedoresModal";
+import { canEditFinancialData, canViewFinancialData, ProductoProveedor } from "../utils/pricingUtils";
 
 export function CatalogosAlmacen() {
-  const { role } = useAuth();
+  const { user, role } = useAuth();
   const canWrite = (role === "admin" || role === "logistica" || role === "almacen") && role !== "gerencia";
+  const canViewTariffs = canViewFinancialData(role);
+  const canEditTariffs = canEditFinancialData(role);
   const [loading, setLoading] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [data, setData] = useState<any[]>([]);
+  const [productTariffsMap, setProductTariffsMap] = useState<Record<number, ProductoProveedor[]>>({});
+  const [tariffsModalProduct, setTariffsModalProduct] = useState<any | null>(null);
+  const [isTarifarioExcelOpen, setIsTarifarioExcelOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterCategory, setFilterCategory] = useState("");
@@ -693,6 +701,21 @@ export function CatalogosAlmacen() {
 
       if (dbError) throw dbError;
       setData(prodData || []);
+
+      // Cargar tarifas multi-proveedor si la tabla existe
+      const { data: tariffsData, error: tariffsErr } = await supabase
+        .from("producto_proveedores")
+        .select("*, proveedores (id, ruc, razon_social)")
+        .eq("activo", true);
+
+      if (!tariffsErr && tariffsData) {
+        const grouped: Record<number, ProductoProveedor[]> = {};
+        (tariffsData as ProductoProveedor[]).forEach((t) => {
+          if (!grouped[t.producto_id]) grouped[t.producto_id] = [];
+          grouped[t.producto_id].push(t);
+        });
+        setProductTariffsMap(grouped);
+      }
     } catch (err: any) {
       setError(err.message || "Error al cargar los productos.");
     } finally {
@@ -1090,6 +1113,15 @@ export function CatalogosAlmacen() {
               Precargar Almacén Demo
             </button>
           )}
+          {canViewTariffs && (
+            <button
+              onClick={() => setIsTarifarioExcelOpen(true)}
+              className="inline-flex items-center gap-2 bg-indigo-600 border border-indigo-500 text-white px-4 py-2.5 rounded-lg text-sm font-semibold shadow-lg shadow-indigo-100 hover:bg-indigo-700 active:scale-95 transition-all"
+            >
+              <Building2 className="w-4 h-4" />
+              Tarifarios Proveedores
+            </button>
+          )}
           <button 
             onClick={() => {
               setExcelFile(null);
@@ -1224,11 +1256,11 @@ export function CatalogosAlmacen() {
                   <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)]">Nombre del Producto</th>
                   <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)]">Categoría</th>
                   <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)]">Unidad</th>
-                  <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)]">Proveedor Principal</th>
-                  <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)]">Precio Unitario</th>
+                  <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)]">Proveedores / Tarifas</th>
+                  <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)]">Precio Ref.</th>
                   <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)] text-center">Es Uniforme</th>
                   <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)] text-center">Estado</th>
-                  {canWrite && <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)] text-right">Acciones</th>}
+                  {(canWrite || canViewTariffs) && <th className="px-6 py-4 sticky top-0 bg-slate-100 z-10 shadow-[inset_0_-1px_0_rgba(0,0,0,0.05)] text-right">Acciones</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1248,13 +1280,79 @@ export function CatalogosAlmacen() {
                       {p.unidades_medida?.codigo || "UND"}
                     </td>
                     <td className="px-6 py-4 text-xs text-slate-600 font-medium">
-                      {p.proveedores?.razon_social || "No asignado"}
+                      {(() => {
+                        const tList = productTariffsMap[p.id] || [];
+                        if (tList.length > 0) {
+                          const preferred = tList.find((t) => t.es_preferido) || tList[0];
+                          return (
+                            <div className="space-y-1">
+                              <div className="font-semibold text-slate-700 truncate max-w-[180px]" title={preferred.proveedores?.razon_social}>
+                                {preferred.proveedores?.razon_social || "Proveedor asignado"}
+                              </div>
+                              {canViewTariffs && (
+                                <button
+                                  type="button"
+                                  onClick={() => setTariffsModalProduct(p)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[10px] font-bold transition-colors"
+                                >
+                                  <Building2 className="w-3 h-3" />
+                                  {tList.length} {tList.length === 1 ? "proveedor" : "proveedores"}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="space-y-1">
+                            <div>{p.proveedores?.razon_social || "No asignado"}</div>
+                            {canViewTariffs && (
+                              <button
+                                type="button"
+                                onClick={() => setTariffsModalProduct(p)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 hover:bg-indigo-50 hover:text-indigo-700 text-[10px] font-bold transition-colors"
+                              >
+                                <Plus className="w-3 h-3" />
+                                Asignar tarifas
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="px-6 py-4">
-                      <span className="inline-flex items-center gap-0.5 text-sm text-indigo-700 font-black">
-                        <span className="text-xs font-bold mr-0.5">S/</span>
-                        {parseFloat(p.precio_unitario).toFixed(2)}
-                      </span>
+                      {(() => {
+                        const tList = productTariffsMap[p.id] || [];
+                        if (tList.length > 1) {
+                          const prices = tList.map((t) => Number(t.precio_con_igv || t.precio_unitario || 0));
+                          const minP = Math.min(...prices);
+                          const maxP = Math.max(...prices);
+                          return (
+                            <div className="text-xs font-extrabold text-indigo-700">
+                              S/ {minP.toFixed(2)} – {maxP.toFixed(2)}
+                              <span className="block text-[9px] font-semibold text-slate-400">c/IGV (rango)</span>
+                            </div>
+                          );
+                        }
+                        if (tList.length === 1) {
+                          return (
+                            <div>
+                              <span className="inline-flex items-center gap-0.5 text-sm text-indigo-700 font-black">
+                                <span className="text-xs font-bold mr-0.5">S/</span>
+                                {Number(tList[0].precio_con_igv || tList[0].precio_unitario || 0).toFixed(2)}
+                              </span>
+                              <span className="block text-[9px] font-semibold text-slate-400">
+                                {tList[0].incluye_igv ? "Inc. IGV" : `Base S/ ${Number(tList[0].precio_sin_igv).toFixed(2)} + IGV`}
+                              </span>
+                            </div>
+                          );
+                        }
+                        return (
+                          <span className="inline-flex items-center gap-0.5 text-sm text-indigo-700 font-black">
+                            <span className="text-xs font-bold mr-0.5">S/</span>
+                            {parseFloat(p.precio_unitario).toFixed(2)}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="px-6 py-4 text-center">
                       <span className={`inline-flex px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider ${
@@ -1270,23 +1368,36 @@ export function CatalogosAlmacen() {
                         {p.activo ? "Activo" : "Inactivo"}
                       </span>
                     </td>
-                    {canWrite && (
+                    {(canWrite || canViewTariffs) && (
                       <td className="px-6 py-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            onClick={() => handleOpenEdit(p)}
-                            className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors"
-                            title="Editar"
-                          >
-                            <Edit2 className="w-4 h-4" />
-                          </button>
-                          <button
-                            onClick={() => handleDelete(p.id)}
-                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
-                            title="Eliminar"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          {canViewTariffs && (
+                            <button
+                              onClick={() => setTariffsModalProduct(p)}
+                              className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded transition-colors"
+                              title="Proveedores, Tarifas e Historial"
+                            >
+                              <Building2 className="w-4 h-4" />
+                            </button>
+                          )}
+                          {canWrite && (
+                            <>
+                              <button
+                                onClick={() => handleOpenEdit(p)}
+                                className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors"
+                                title="Editar"
+                              >
+                                <Edit2 className="w-4 h-4" />
+                              </button>
+                              <button
+                                onClick={() => handleDelete(p.id)}
+                                className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
+                                title="Eliminar"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     )}
@@ -1756,6 +1867,30 @@ export function CatalogosAlmacen() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Modal Multi-Proveedor y Tarifas por Producto */}
+      {tariffsModalProduct && (
+        <ProductoProveedoresModal
+          producto={tariffsModalProduct}
+          proveedores={proveedores}
+          userId={user?.id}
+          canWrite={canEditTariffs}
+          onClose={() => setTariffsModalProduct(null)}
+          onUpdated={loadProductos}
+        />
+      )}
+
+      {/* Modal Importación/Exportación Excel de Tarifarios */}
+      {isTarifarioExcelOpen && (
+        <TarifarioExcelModal
+          productos={data}
+          proveedores={proveedores}
+          userId={user?.id}
+          canWrite={canEditTariffs}
+          onClose={() => setIsTarifarioExcelOpen(false)}
+          onImported={loadProductos}
+        />
       )}
     </div>
   );
