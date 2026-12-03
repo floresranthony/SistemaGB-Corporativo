@@ -12,13 +12,17 @@ import {
   History,
   Info,
   Package,
+  PieChart,
   RefreshCw,
+  Table2,
   TrendingUp,
   Wallet,
 } from "lucide-react";
 import { supabase } from "../utils/supabase";
 import { DEFAULT_IGV_RATE, formatCurrencyPEN } from "../utils/pricingUtils";
+import { BudgetAlertItem, DashboardGastosVisual } from "../components/DashboardGastosVisual";
 
+type ViewMode = "visual" | "detallado";
 type TabKey = "clientes" | "proveedores" | "productos";
 type QtyBase = "aprobada" | "entregada";
 
@@ -47,6 +51,7 @@ export function DashboardGastos() {
   const [filterTipo, setFilterTipo] = useState<"all" | "Materiales_y_EPP" | "Uniformes_Almacen">("all");
   const [showWithIgv, setShowWithIgv] = useState(true);
   const [qtyBase, setQtyBase] = useState<QtyBase>("aprobada");
+  const [viewMode, setViewMode] = useState<ViewMode>("visual");
   const [activeTab, setActiveTab] = useState<TabKey>("clientes");
 
   const [loading, setLoading] = useState(false);
@@ -187,14 +192,15 @@ export function DashboardGastos() {
       const monthKey = req.fecha_solicitud ? String(req.fecha_solicitud).slice(0, 7) : "Sin fecha";
 
       details.forEach((det: any) => {
+        const approvedQty = Number(
+          det.cantidad_aprobada !== undefined && det.cantidad_aprobada !== null
+            ? det.cantidad_aprobada
+            : det.cantidad_solicitada || 0
+        );
         const qty =
           qtyBase === "entregada"
             ? Number(det.cantidad_entregada || 0)
-            : Number(
-                det.cantidad_aprobada !== undefined && det.cantidad_aprobada !== null
-                  ? det.cantidad_aprobada
-                  : det.cantidad_solicitada || 0
-              );
+            : approvedQty;
 
         const hasSnapshot =
           det.precio_unitario_con_igv != null || det.precio_unitario_sin_igv != null;
@@ -230,11 +236,13 @@ export function DashboardGastos() {
           categoriaNombre: det.productos?.categorias_producto?.nombre || "Sin categoría",
           unidad: det.productos?.unidades_medida?.codigo || "UND",
           qty,
+          approvedQty,
           hasSnapshot,
           unitSin,
           unitCon,
           subSin: qty * unitSin,
           subCon: qty * unitCon,
+          approvedSubCon: approvedQty * unitCon,
         });
       });
     });
@@ -276,10 +284,9 @@ export function DashboardGastos() {
     };
   }, [flatLines, filterEmpresa, filterCliente]);
 
-  // Filtered lines
-  const filteredLines = useMemo(() => {
+  // Filtered lines (base includes approvedQty > 0 for budget alerts even when viewing Cant. Entregada)
+  const filteredLinesBase = useMemo(() => {
     return flatLines.filter((l) => {
-      if (l.qty <= 0) return false;
       if (filterEmpresa && String(l.empresaId) !== filterEmpresa) return false;
       if (filterCliente && String(l.clienteId) !== filterCliente) return false;
       if (filterSede && String(l.sedeId) !== filterSede) return false;
@@ -297,6 +304,11 @@ export function DashboardGastos() {
     filterCategoria,
     filterTipo,
   ]);
+
+  const filteredLines = useMemo(
+    () => filteredLinesBase.filter((l) => l.qty > 0),
+    [filteredLinesBase]
+  );
 
   const uncostedCount = useMemo(
     () => filteredLines.filter((l) => !l.hasSnapshot).length,
@@ -344,6 +356,7 @@ export function DashboardGastos() {
         totalConIgv: number;
         reqIds: Set<number>;
         lineCount: number;
+        totalUnits: number;
         products: Map<
           number,
           {
@@ -376,6 +389,41 @@ export function DashboardGastos() {
     >();
 
     const monthlyMap = new Map<string, { month: string; totalSinIgv: number; totalConIgv: number }>();
+    const categoriesMap = new Map<
+      string,
+      { categoriaNombre: string; totalSinIgv: number; totalConIgv: number; qty: number; lineCount: number }
+    >();
+    const approvedSedeMap = new Map<
+      number,
+      {
+        sedeId: number;
+        sedeNombre: string;
+        clienteId: number;
+        clienteNombre: string;
+        presupuesto: number;
+        gastoAprobadoConIgv: number;
+        reqIds: Set<number>;
+      }
+    >();
+
+    // Evaluar alertas de presupuesto siempre sobre gasto APROBADO (con IGV)
+    filteredLinesBase.forEach((l) => {
+      if (!l.hasSnapshot || l.approvedQty <= 0) return;
+      if (!approvedSedeMap.has(l.sedeId)) {
+        approvedSedeMap.set(l.sedeId, {
+          sedeId: l.sedeId,
+          sedeNombre: l.sedeNombre,
+          clienteId: l.clienteId,
+          clienteNombre: l.clienteNombre,
+          presupuesto: l.sedePresupuesto,
+          gastoAprobadoConIgv: 0,
+          reqIds: new Set(),
+        });
+      }
+      const asEntry = approvedSedeMap.get(l.sedeId)!;
+      asEntry.gastoAprobadoConIgv += l.approvedSubCon;
+      asEntry.reqIds.add(l.reqId);
+    });
 
     filteredLines.forEach((l) => {
       if (!l.hasSnapshot) return;
@@ -426,6 +474,7 @@ export function DashboardGastos() {
           totalConIgv: 0,
           reqIds: new Set(),
           lineCount: 0,
+          totalUnits: 0,
           products: new Map(),
           clients: new Map(),
         });
@@ -435,6 +484,7 @@ export function DashboardGastos() {
       supEntry.totalConIgv += l.subCon;
       supEntry.reqIds.add(l.reqId);
       supEntry.lineCount += 1;
+      supEntry.totalUnits += l.qty;
 
       if (!supEntry.products.has(l.productoId)) {
         supEntry.products.set(l.productoId, {
@@ -490,6 +540,22 @@ export function DashboardGastos() {
       const mEntry = monthlyMap.get(l.monthKey)!;
       mEntry.totalSinIgv += l.subSin;
       mEntry.totalConIgv += l.subCon;
+
+      // Category
+      if (!categoriesMap.has(l.categoriaNombre)) {
+        categoriesMap.set(l.categoriaNombre, {
+          categoriaNombre: l.categoriaNombre,
+          totalSinIgv: 0,
+          totalConIgv: 0,
+          qty: 0,
+          lineCount: 0,
+        });
+      }
+      const catEntry = categoriesMap.get(l.categoriaNombre)!;
+      catEntry.totalSinIgv += l.subSin;
+      catEntry.totalConIgv += l.subCon;
+      catEntry.qty += l.qty;
+      catEntry.lineCount += 1;
     });
 
     const totalDisplayed = showWithIgv ? totalConIgv : totalSinIgv;
@@ -563,6 +629,57 @@ export function DashboardGastos() {
       }))
       .sort((a, b) => a.month.localeCompare(b.month));
 
+    const categories = Array.from(categoriesMap.values())
+      .map((cat) => {
+        const displayed = showWithIgv ? cat.totalConIgv : cat.totalSinIgv;
+        return {
+          ...cat,
+          displayed,
+          sharePct: totalDisplayed > 0 ? (displayed / totalDisplayed) * 100 : 0,
+        };
+      })
+      .sort((a, b) => b.displayed - a.displayed);
+
+    const allSedesRanked = clients
+      .flatMap((c) =>
+        c.sedes.map((s) => {
+          const execPct = s.presupuesto > 0 ? (s.totalConIgv / s.presupuesto) * 100 : 0;
+          return {
+            ...s,
+            clienteId: c.clienteId,
+            clienteNombre: c.clienteNombre,
+            sharePct: totalDisplayed > 0 ? (s.displayed / totalDisplayed) * 100 : 0,
+            execPct,
+            exceso: s.presupuesto > 0 ? Math.max(0, s.totalConIgv - s.presupuesto) : 0,
+          };
+        })
+      )
+      .sort((a, b) => b.displayed - a.displayed);
+
+    let totalBudgetedSedesCount = 0;
+    const budgetAlerts: BudgetAlertItem[] = [];
+    approvedSedeMap.forEach((s) => {
+      if (s.presupuesto <= 0) return;
+      totalBudgetedSedesCount += 1;
+      const execPct = (s.gastoAprobadoConIgv / s.presupuesto) * 100;
+      if (execPct >= 85) {
+        budgetAlerts.push({
+          sedeId: s.sedeId,
+          sedeNombre: s.sedeNombre,
+          clienteId: s.clienteId,
+          clienteNombre: s.clienteNombre,
+          presupuesto: s.presupuesto,
+          gastoAprobadoConIgv: s.gastoAprobadoConIgv,
+          execPct,
+          exceso: Math.max(0, s.gastoAprobadoConIgv - s.presupuesto),
+          saldo: Math.max(0, s.presupuesto - s.gastoAprobadoConIgv),
+          reqCount: s.reqIds.size,
+          severity: execPct > 100 ? "EXCEDIDO" : "RIESGO",
+        });
+      }
+    });
+    budgetAlerts.sort((a, b) => b.execPct - a.execPct);
+
     // Ignore unused helper lint
     void pickAmount;
 
@@ -576,11 +693,15 @@ export function DashboardGastos() {
       topClient: clients[0] || null,
       topSupplier: suppliers[0] || null,
       clients,
+      allSedesRanked,
       suppliers,
+      categories,
       products,
       monthly,
+      budgetAlerts,
+      totalBudgetedSedesCount,
     };
-  }, [filteredLines, showWithIgv]);
+  }, [filteredLines, filteredLinesBase, showWithIgv]);
 
   // Multi-supplier price comparison from current active tariffs
   const priceComparisons = useMemo(() => {
@@ -1104,7 +1225,68 @@ export function DashboardGastos() {
         </div>
       </div>
 
-      {/* Tabs */}
+      {/* Selector Principal: Gráficos y % vs Detallado */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-white p-2 rounded-2xl border border-slate-200 shadow-xs">
+        <div className="inline-flex rounded-xl bg-slate-100 p-1 gap-1">
+          <button
+            type="button"
+            onClick={() => setViewMode("visual")}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-extrabold transition-all ${
+              viewMode === "visual"
+                ? "bg-white text-indigo-700 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <PieChart className="w-4 h-4" />
+            Gráficos y %
+            {analytics.budgetAlerts.filter((a) => a.severity === "EXCEDIDO").length > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 text-[10px] font-black">
+                {analytics.budgetAlerts.filter((a) => a.severity === "EXCEDIDO").length} alerta(s)
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode("detallado")}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-extrabold transition-all ${
+              viewMode === "detallado"
+                ? "bg-white text-blue-700 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Table2 className="w-4 h-4" />
+            Detallado (Tablas)
+          </button>
+        </div>
+
+        <span className="text-[11px] text-slate-400 px-2">
+          {viewMode === "visual"
+            ? "Vista ejecutiva: alertas de presupuesto, participación % por proveedor, cliente/sede y categoría."
+            : "Vista detallada: desglose completo por cliente, sede, proveedor, producto y comparativa de tarifas."}
+        </span>
+      </div>
+
+      {viewMode === "visual" ? (
+        <DashboardGastosVisual
+          analytics={analytics}
+          showWithIgv={showWithIgv}
+          onJumpToDetailedSupplier={(supplierKey) => {
+            setSelectedSupplierKey(supplierKey);
+            setActiveTab("proveedores");
+            setViewMode("detallado");
+          }}
+          onJumpToDetailedClients={() => {
+            setActiveTab("clientes");
+            setViewMode("detallado");
+          }}
+          onJumpToDetailedProducts={() => {
+            setActiveTab("productos");
+            setViewMode("detallado");
+          }}
+        />
+      ) : (
+        <>
+      {/* Tabs Vista Detallada */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-1">
         <button
           type="button"
@@ -1631,6 +1813,8 @@ export function DashboardGastos() {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );
