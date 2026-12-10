@@ -11,6 +11,11 @@ import {
   X,
 } from "lucide-react";
 import { supabase } from "../utils/supabase";
+import {
+  formatProveedorDbError,
+  normalizeRazonSocial,
+  validateProveedorInput,
+} from "../utils/proveedorValidation";
 
 export interface ProveedorOptionItem {
   id: number;
@@ -326,14 +331,14 @@ export function QuickCreateProveedorModal({
     setError(null);
 
     const cleanRuc = ruc.replace(/\D/g, "").trim();
-    const cleanName = razonSocial.trim();
+    const cleanName = normalizeRazonSocial(razonSocial);
 
-    if (cleanRuc.length !== 11) {
-      setError("El RUC debe tener exactamente 11 dígitos.");
-      return;
-    }
-    if (!cleanName) {
-      setError("La Razón Social es obligatoria.");
+    const validationError = validateProveedorInput({
+      ruc: cleanRuc,
+      razon_social: cleanName,
+    });
+    if (validationError) {
+      setError(validationError);
       return;
     }
 
@@ -370,7 +375,7 @@ export function QuickCreateProveedorModal({
       onCreated(inserted);
     } catch (err: any) {
       console.error("Error creating quick proveedor:", err);
-      setError(err.message || "No se pudo registrar el proveedor.");
+      setError(formatProveedorDbError(err));
     } finally {
       setSaving(false);
     }

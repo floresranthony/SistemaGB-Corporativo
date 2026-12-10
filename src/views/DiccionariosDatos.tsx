@@ -12,8 +12,14 @@ import {
   Search, 
   ArrowRight,
   TrendingUp,
-  FileText
+  FileText,
+  AlertTriangle
 } from "lucide-react";
+import {
+  formatProveedorDbError,
+  normalizeRazonSocial,
+  validateProveedorInput,
+} from "../utils/proveedorValidation";
 
 type DictionaryType = 
   | "cargos" 
@@ -39,6 +45,7 @@ export function DiccionariosDatos() {
   // State for Form Modals / Inline Edit
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<any | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   
   // Dynamic Form Values
   const [formValues, setFormValues] = useState<Record<string, any>>({});
@@ -223,6 +230,7 @@ export function DiccionariosDatos() {
   // Open Add Modal
   const handleOpenAdd = () => {
     setEditingId(null);
+    setModalError(null);
     const defaults: Record<string, any> = {};
     if (
       activeTab === "cargos" || 
@@ -241,6 +249,7 @@ export function DiccionariosDatos() {
   // Open Edit Modal
   const handleOpenEdit = (item: any) => {
     setEditingId(item.id);
+    setModalError(null);
     setFormValues({ ...item });
     setIsModalOpen(true);
   };
@@ -248,14 +257,32 @@ export function DiccionariosDatos() {
   // Save / Update Data
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
+    setModalError(null);
     setError(null);
+
+    let payload = { ...formValues };
+    if (activeTab === "proveedores") {
+      const validationError = validateProveedorInput(payload);
+      if (validationError) {
+        setModalError(validationError);
+        return;
+      }
+      payload = {
+        ...payload,
+        ruc: String(payload.ruc ?? "").replace(/\D/g, "").trim(),
+        razon_social: normalizeRazonSocial(String(payload.razon_social ?? "")),
+        contacto_nombre: payload.contacto_nombre ? String(payload.contacto_nombre).trim() : null,
+        contacto_telefono: payload.contacto_telefono ? String(payload.contacto_telefono).trim() : null,
+      };
+    }
+
+    setLoading(true);
     try {
       if (editingId) {
         // Update
         const { error: dbError } = await supabase
           .from(activeTab)
-          .update(formValues)
+          .update(payload)
           .eq("id", editingId);
 
         if (dbError) throw dbError;
@@ -263,15 +290,20 @@ export function DiccionariosDatos() {
         // Create
         const { error: dbError } = await supabase
           .from(activeTab)
-          .insert([formValues]);
+          .insert([payload]);
 
         if (dbError) throw dbError;
       }
       setIsModalOpen(false);
+      setModalError(null);
       fetchData(activeTab);
     } catch (err: any) {
       console.error("Error saving data:", err);
-      setError(err.message || "Error al guardar el registro.");
+      const friendlyMessage =
+        activeTab === "proveedores"
+          ? formatProveedorDbError(err)
+          : err.message || "Error al guardar el registro.";
+      setModalError(friendlyMessage);
     } finally {
       setLoading(false);
     }
@@ -292,7 +324,11 @@ export function DiccionariosDatos() {
       fetchData(activeTab);
     } catch (err: any) {
       console.error("Error deleting data:", err);
-      setError(err.message || "Este registro no se puede eliminar porque está referenciado en otras tablas.");
+      setError(
+        activeTab === "proveedores"
+          ? formatProveedorDbError(err)
+          : err.message || "Este registro no se puede eliminar porque está referenciado en otras tablas."
+      );
     } finally {
       setLoading(false);
     }
@@ -608,6 +644,12 @@ export function DiccionariosDatos() {
               </div>
 
               <form id="dictForm" onSubmit={handleSave} className="space-y-4">
+                {modalError && (
+                  <div className="bg-red-50 border border-red-200 text-red-700 px-3.5 py-2.5 rounded-xl text-xs font-semibold flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{modalError}</span>
+                  </div>
+                )}
                 {/* ID field for Ubigeo as primary key */}
                 {activeTab === "ubigeo_distritos" && (
                   <div>
