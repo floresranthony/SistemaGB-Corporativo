@@ -417,6 +417,8 @@ export function FichasPersonal() {
       sexo: "Masculino",
       tipo_documento_id: tiposDoc[0]?.id || "",
       sistema_pension_id: pensiones[0]?.id || "",
+      condicion_domicilio: "Domiciliado",
+      otros_empleadores_quinta: false,
       fecha_ingreso: todayStr,
       fecha_primer_contrato: todayStr,
 
@@ -718,6 +720,8 @@ export function FichasPersonal() {
     payload.banco_cts_id = personaForm.banco_cts_id ? parseInt(personaForm.banco_cts_id) : null;
     payload.cuenta_cts = personaForm.cuenta_cts ? personaForm.cuenta_cts.trim() : null;
     payload.codigo_cuss_afp = personaForm.codigo_cuss_afp ? personaForm.codigo_cuss_afp.trim() : null;
+    payload.condicion_domicilio = personaForm.condicion_domicilio || "Domiciliado";
+    payload.otros_empleadores_quinta = Boolean(personaForm.otros_empleadores_quinta);
     payload.fecha_ultimo_emo = personaForm.fecha_ultimo_emo || null;
     payload.talla_polo = personaForm.talla_polo ? personaForm.talla_polo.trim() : null;
     payload.talla_pantalon = personaForm.talla_pantalon ? personaForm.talla_pantalon.trim() : null;
@@ -3957,6 +3961,31 @@ export function FichasPersonal() {
                     className="w-full p-2.5 border border-slate-200 rounded-lg text-sm focus:ring-2 focus:ring-blue-100 focus:outline-none font-mono"
                     placeholder="Solo si es AFP (opcional)"
                   />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-slate-600 uppercase tracking-wider block mb-1">Condición Domiciliaria (R08)</label>
+                  <select
+                    value={personaForm.condicion_domicilio || "Domiciliado"}
+                    onChange={(e) => setPersonaForm({ ...personaForm, condicion_domicilio: e.target.value })}
+                    className="w-full p-2.5 border border-slate-200 rounded-lg text-sm bg-white focus:ring-2 focus:ring-blue-100 focus:outline-none"
+                  >
+                    <option value="Domiciliado">Domiciliado</option>
+                    <option value="No domiciliado">No domiciliado</option>
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-2.5 pt-5">
+                  <input
+                    id="otros-empleadores-quinta"
+                    type="checkbox"
+                    checked={Boolean(personaForm.otros_empleadores_quinta)}
+                    onChange={(e) => setPersonaForm({ ...personaForm, otros_empleadores_quinta: e.target.checked })}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <label htmlFor="otros-empleadores-quinta" className="text-xs font-bold text-slate-700 uppercase tracking-wider cursor-pointer">
+                    Otros Empleadores de 5ta Categoría
+                  </label>
                 </div>
 
                 <div>

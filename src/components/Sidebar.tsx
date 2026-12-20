@@ -78,7 +78,7 @@ export function Sidebar({
 
           if (currentRole === "planilla") {
             if (group.name === "Pizarra Digital") return false;
-            return item.path === "/rrhh/tareo" || item.path === "/rrhh/fichas" || item.path === "/rrhh/vacaciones";
+            return item.path === "/rrhh/tareo" || item.path === "/rrhh/fichas" || item.path === "/rrhh/vacaciones" || item.path === "/rrhh/boletas-r08";
           }
 
           // Reclutamiento / Reclutador permissions

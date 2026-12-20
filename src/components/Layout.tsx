@@ -25,6 +25,7 @@ import { DashboardLogistica } from "../views/DashboardLogistica.tsx";
 import { DashboardGastos } from "../views/DashboardGastos.tsx";
 import { Reportes } from "../views/Reportes";
 import { TareoSedes } from "../views/TareoSedes";
+import { BoletasR08 } from "../views/BoletasR08";
 import { navigationStructure } from "../navigation";
 
 interface LayoutProps {
@@ -86,7 +87,7 @@ const isPathAllowed = (path: string, currentRole: string): boolean => {
 
         if (currentRole === "planilla") {
           if (group.name === "Pizarra Digital") return false;
-          return item.path === "/rrhh/tareo" || item.path === "/rrhh/fichas" || item.path === "/rrhh/vacaciones";
+          return item.path === "/rrhh/tareo" || item.path === "/rrhh/fichas" || item.path === "/rrhh/vacaciones" || item.path === "/rrhh/boletas-r08";
         }
 
         // Reclutamiento / Reclutador permissions
@@ -212,6 +213,15 @@ export function Layout() {
           );
         }
         return <TareoSedes />;
+      case "/rrhh/boletas-r08":
+        if (!["admin", "gerencia", "planilla", "rrhh"].includes(currentRole)) {
+          return (
+            <div className="p-8 text-center text-slate-600 font-bold bg-white rounded-2xl border border-slate-150 shadow-sm max-w-lg mx-auto mt-12">
+              ⚠️ Acceso Denegado: Tu rol de usuario no tiene autorización para acceder al módulo de Boletas Mensuales R08.
+            </div>
+          );
+        }
+        return <BoletasR08 />;
       case "/almacen/kardex":
         return <KardexEntregas />;
       case "/config/accesos":

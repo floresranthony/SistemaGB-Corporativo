@@ -22,6 +22,7 @@ import {
   TrendingUp,
   Wallet,
   History,
+  FileCheck2,
 } from "lucide-react";
 
 export const navigationStructure = [
@@ -57,6 +58,7 @@ export const navigationStructure = [
       { name: "Fichas de Personal", path: "/rrhh/fichas", icon: UserSquare },
       { name: "Control de Vacaciones", path: "/rrhh/vacaciones", icon: Calendar },
       { name: "Tareo por Sedes", path: "/rrhh/tareo", icon: ClipboardCheck },
+      { name: "Boletas Mensuales (R08)", path: "/rrhh/boletas-r08", icon: FileCheck2 },
     ],
   },
   {
