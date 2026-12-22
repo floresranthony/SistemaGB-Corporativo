@@ -4840,7 +4840,7 @@ export function FichasPersonal() {
                           </span>
                           {v.estado === "Inactivo" && v.fecha_cese && (
                             <div className="text-[10px] text-slate-500 font-medium mt-1">
-                              <div>Cese: {new Date(v.fecha_cese).toLocaleDateString("es-PE")}</div>
+                              <div>Cese: {formatDMY(v.fecha_cese)}</div>
                               {v.motivo_cese && (
                                 <div className="text-red-650 italic font-normal mt-0.5 max-w-[180px] break-words mx-auto" title={v.motivo_cese}>
                                   Motivo: {v.motivo_cese}
