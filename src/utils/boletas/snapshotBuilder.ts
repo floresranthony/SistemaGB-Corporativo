@@ -30,6 +30,7 @@ export function construirSnapshotBoletaR08(params: {
   version: number;
   fechaEmision?: Date;
   numeroOrden?: string;
+  esBaja?: boolean;
 }): SnapshotBoletaR08 {
   const ahora = params.fechaEmision || new Date();
   const dd = String(ahora.getDate()).padStart(2, "0");
@@ -52,8 +53,15 @@ export function construirSnapshotBoletaR08(params: {
     esVigente: true,
   });
 
-  const situacion =
-    params.calculo.jornada.dias_subsidiados > 0 || params.vinculo.estado === "Activo"
+  const prefijoPeriodo = `${params.periodo.anio}-${String(params.periodo.mes).padStart(2, "0")}`;
+  const cesoEnPeriodo = Boolean(
+    params.esBaja ||
+      (params.vinculo.fecha_cese && params.vinculo.fecha_cese.startsWith(prefijoPeriodo))
+  );
+
+  const situacion = cesoEnPeriodo
+    ? "BAJA"
+    : params.calculo.jornada.dias_subsidiados > 0 || params.vinculo.estado === "Activo"
       ? "ACTIVO O SUBSIDIADO"
       : params.vinculo.estado.toUpperCase();
 

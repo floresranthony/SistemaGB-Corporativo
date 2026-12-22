@@ -39,6 +39,7 @@ export interface EmpresaMaestro {
   ruc: string;
   razon_social: string;
   aliases_planilla: string[];
+  logo_url?: string | null;
   activo?: boolean;
 }
 
@@ -72,6 +73,9 @@ export interface VinculoMaestro {
   persona_id: number;
   empresa_interna_id: number;
   tipo_trabajador_nombre: string;
+  cargo_nombre?: string | null;
+  regimen_laboral_nombre?: string | null;
+  dias_vacaciones_anual?: number; // 30 = GENERAL, 15 = ESPECIAL
   fecha_ingreso: string | null; // YYYY-MM-DD
   fecha_cese: string | null; // YYYY-MM-DD
   estado: string;
@@ -288,6 +292,202 @@ export interface DecisionesUsuarioFila {
   ah_afecto_essalud?: boolean;
   ai_codigo_confirmado?: string | null;
   ai_afecto_essalud?: boolean;
+
+  // Liquidación de Beneficios Sociales aprobada e integrada en R08
+  liquidacion_aprobada?: LiquidacionIntegradaR08 | null;
+}
+
+export type RegimenLiquidacion = "GENERAL" | "ESPECIAL";
+
+export interface TasaPensionVigencia {
+  id?: number;
+  codigo_regimen: string; // ONP, INTM, PRIM, PROM, HABM, INTF, PRIF, PROF, HABF, -
+  nombre_mostrar: string;
+  tipo: "ONP" | "AFP" | "NINGUNO";
+  tasa_aporte: number;
+  tasa_comision: number;
+  tasa_prima: number;
+  tasa_total: number;
+  vigente_desde: string;
+  vigente_hasta?: string | null;
+  observacion?: string | null;
+}
+
+export interface MesHistoricoVariable {
+  anio: number;
+  mes: number;
+  etiqueta: string; // ej. '2026-08'
+  horas_extras: number;
+  nocturnidad: number;
+  faltas_dias: number;
+  origen: "PLANILLA" | "TAREO" | "MANUAL";
+}
+
+export interface AjusteManualLiquidacion {
+  descripcion: string;
+  tipo: "INGRESO" | "DESCUENTO";
+  monto: number;
+}
+
+export interface InputsLiquidacion {
+  fecha_inicio: string; // YYYY-MM-DD
+  fecha_cese: string; // YYYY-MM-DD
+  regimen_tipo: RegimenLiquidacion;
+  motivo_cese?: string;
+
+  // Sueldo y variables
+  sueldo_basico: number;
+  asignacion_familiar: number;
+  ultima_gratificacion_percibida: number;
+  meses_variables: MesHistoricoVariable[]; // últimos 6 meses para HE y Nocturnidad
+
+  // Días y faltas (base comercial 30 días/mes)
+  faltas_total_vinculo: number; // descuenta del tiempo computable total
+  faltas_semestre_cts: number; // descuenta del periodo de CTS trunca
+  dias_vacaciones_anios_anteriores: number; // saldo pendiente de periodos previos (desde ControlVacaciones)
+  faltas_periodo_vacaciones: number; // faltas que descuentan del periodo vacacional trunco
+  meses_grati_completos_override?: number | null; // override opcional para meses completos de gratificación trunca
+
+  // Intereses CTS y ajustes libres (ej. saldo planilla)
+  intereses_cts: number;
+  ajustes: AjusteManualLiquidacion[];
+
+  // Tasa pensionaria aplicable a Vacaciones Truncas (0114)
+  codigo_tasa_pension: string;
+  tasa_pension_nombre: string;
+  tasa_pension_tipo: "ONP" | "AFP" | "NINGUNO";
+  tasa_aporte: number;
+  tasa_comision: number;
+  tasa_prima: number;
+  tasa_total: number;
+
+  // Integración R08
+  integrar_en_r08: boolean;
+}
+
+export interface ResultadoLiquidacion {
+  aplica_beneficios: boolean; // false si días efectivos < 30 (< 1 mes)
+  motivo_no_aplica?: string | null;
+
+  // Tiempo computable total (base comercial 30)
+  total_dias_comerciales: number;
+  dias_no_laborados: number;
+  dias_efectivos_laborados: number;
+  tiempo_computable: { anios: number; meses: number; dias: number };
+
+  // Promedios y Remuneración Computable
+  meses_con_he: number;
+  promedio_he: number;
+  meses_con_nocturnidad: number;
+  promedio_nocturnidad: number;
+  sexto_gratificacion: number;
+  rem_computable_cts: number;
+  rem_computable_vacaciones: number;
+  rem_computable_gratificacion: number;
+
+  // 1° CTS Trunca (0904)
+  cts: {
+    periodo_desde: string;
+    periodo_hasta: string;
+    dias_computables: number;
+    meses: number;
+    dias: number;
+    base_imponible: number; // 0904
+    intereses: number;
+    neto: number;
+  };
+
+  // 2° Vacaciones Truncas (0114)
+  vacaciones: {
+    periodo_desde: string;
+    periodo_hasta: string;
+    anios: number;
+    meses: number;
+    dias: number;
+    bruto_anios: number;
+    bruto_meses: number;
+    bruto_dias: number;
+    base_imponible: number; // 0114
+    descuento_anios: number;
+    descuento_meses: number;
+    descuento_dias: number;
+    descuento_total: number;
+    desglose_pension: {
+      onp_0607: number;
+      afp_comision_0601: number;
+      afp_prima_0606: number;
+      afp_aporte_0608: number;
+    };
+    neto_anios: number;
+    neto_meses: number;
+    neto_dias: number;
+    neto: number;
+  };
+
+  // 3° Gratificaciones Truncas (0407) + Bonif. Extraord. 9% (0313)
+  gratificacion: {
+    periodo_desde: string;
+    periodo_hasta: string;
+    meses_completos: number;
+    base_gratificacion: number; // 0407
+    bonificacion_extraordinaria: number; // 0313 (9%)
+    neto: number;
+  };
+
+  // 4° Otros ajustes (ingresos/descuentos)
+  total_otros_ingresos: number;
+  total_otros_descuentos: number;
+
+  // Total a pagar en hoja de liquidación
+  total_a_pagar: number;
+  total_en_letras: string;
+}
+
+export interface LiquidacionIntegradaR08 {
+  liquidacion_id?: number | null;
+  version: number;
+  fecha_cese: string; // YYYY-MM-DD -> corta intervalo y pone Situación = BAJA
+  aplica_beneficios: boolean;
+  vacaciones_truncas_0114: number;
+  bonif_extraord_0313: number;
+  grati_proporcional_0407: number;
+  cts_trunca_0904: number;
+  onp_vacaciones_0607: number;
+  afp_comision_vacaciones_0601: number;
+  afp_prima_vacaciones_0606: number;
+  afp_aporte_vacaciones_0608: number;
+  neto_liquidacion: number;
+}
+
+export interface SnapshotLiquidacionPDF {
+  template_version: string;
+  version: number;
+  aprobado_en_iso: string;
+  empresa: {
+    id: number;
+    ruc: string;
+    razon_social: string;
+    logo_url?: string | null;
+  };
+  firma: {
+    vigencia_id: number | null;
+    storage_path: string | null;
+    firmante_nombre: string | null;
+    firmante_cargo: string | null;
+  };
+  trabajador: {
+    persona_id: number;
+    vinculo_laboral_id: number;
+    apellidos_y_nombres: string;
+    documento: string;
+    ocupacion: string;
+    fecha_inicio: string;
+    fecha_cese: string;
+    regimen_label: string; // 'GENERAL' | 'ESPECIAL'
+  };
+  inputs: InputsLiquidacion;
+  resultado: ResultadoLiquidacion;
+  nombre_archivo_pdf: string;
 }
 
 export interface MotivoPendiente {

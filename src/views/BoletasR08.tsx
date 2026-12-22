@@ -4,10 +4,12 @@ import {
   AlertOctagon,
   AlertTriangle,
   Archive,
+  Calculator,
   CheckCircle2,
   Download,
   Eye,
   FileCheck2,
+  FileCode2,
   FileSpreadsheet,
   FileText,
   Filter,
@@ -25,6 +27,8 @@ import {
   actualizarEmpresasPeriodo,
   actualizarFilaCalculada,
   cargarFilasYEmisionesPeriodo,
+  cargarLiquidacionesPeriodo,
+  cargarLogoEmpresaComoDataUrl,
   cargarMaestrosBoletas,
   cargarSegurosPeriodo,
   descargarFirmaComoDataUrl,
@@ -35,6 +39,7 @@ import {
   resolverParametrosParaPeriodo,
   type BoletaEmisionDbRow,
   type BoletaFilaDbRow,
+  type BoletaLiquidacionDbRow,
   type FeriadoRow,
   type FirmaVigenciaRow,
   type ParametroVigenciaRow,
@@ -54,6 +59,7 @@ import {
   generarZipBoletasPlame,
   type FirmaImagenCargada,
 } from "../utils/boletas/pdfGenerator";
+import { generarPdfLiquidacion } from "../utils/boletas/liquidacionPdfGenerator";
 import { construirSnapshotBoletaR08 } from "../utils/boletas/snapshotBuilder";
 import type {
   ConceptoEmpresaConfig,
@@ -61,11 +67,14 @@ import type {
   EmpresaMaestro,
   SegurosEmpresaPeriodo,
   SnapshotBoletaR08,
+  TasaPensionVigencia,
   VariantePlanilla,
   VinculoMaestro,
 } from "../utils/boletas/types";
 import { ConfiguracionMensualPanel } from "../components/boletas/ConfiguracionMensualPanel";
+import { ExportarPlameModal } from "../components/boletas/ExportarPlameModal";
 import { ImportarPlanillaPanel } from "../components/boletas/ImportarPlanillaPanel";
+import { LiquidacionModal } from "../components/boletas/LiquidacionModal";
 import { PdfPreviewModal } from "../components/boletas/PdfPreviewModal";
 import { RevisionFilaDrawer } from "../components/boletas/RevisionFilaDrawer";
 
@@ -95,6 +104,7 @@ export function BoletasR08() {
   const [conceptosEmpresa, setConceptosEmpresa] = useState<ConceptoEmpresaConfig[]>([]);
   const [firmas, setFirmas] = useState<FirmaVigenciaRow[]>([]);
   const [feriados, setFeriados] = useState<FeriadoRow[]>([]);
+  const [tasasPension, setTasasPension] = useState<TasaPensionVigencia[]>([]);
   const [catalogoConceptos, setCatalogoConceptos] = useState<Record<string, any>>({});
   const [catalogoSuspensiones, setCatalogoSuspensiones] = useState<Record<string, any>>({});
 
@@ -105,6 +115,7 @@ export function BoletasR08() {
   >(new Map());
   const [filas, setFilas] = useState<BoletaFilaDbRow[]>([]);
   const [emisiones, setEmisiones] = useState<BoletaEmisionDbRow[]>([]);
+  const [liquidaciones, setLiquidaciones] = useState<BoletaLiquidacionDbRow[]>([]);
   const [ultimaImportacion, setUltimaImportacion] = useState<any | null>(null);
 
   // Filtros y selección
@@ -114,8 +125,10 @@ export function BoletasR08() {
   const [filterCategoriaPend, setFilterCategoriaPend] = useState<string>("");
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
-  // Drawer revisión y Modal PDF
+  // Drawer revisión, Modal Liquidación, Modal PLAME y Modal PDF
   const [drawerFila, setDrawerFila] = useState<BoletaFilaDbRow | null>(null);
+  const [liqModalFila, setLiqModalFila] = useState<BoletaFilaDbRow | null>(null);
+  const [plameModalOpen, setPlameModalOpen] = useState(false);
   const [previewState, setPreviewState] = useState<{
     open: boolean;
     snapshot: SnapshotBoletaR08 | null;
@@ -172,6 +185,7 @@ export function BoletasR08() {
         setConceptosEmpresa(maestros.conceptosEmpresa);
         setFirmas(maestros.firmas);
         setFeriados(maestros.feriados);
+        setTasasPension(maestros.tasasPension);
         setCatalogoConceptos(maestros.catalogoConceptos);
         setCatalogoSuspensiones(maestros.catalogoSuspensiones);
 
@@ -180,13 +194,15 @@ export function BoletasR08() {
         const per = await obtenerOCrearPeriodo(anioTarget, mesTarget, defaultIds, user?.id);
         setPeriodoRow(per);
 
-        const [segs, dataFilas] = await Promise.all([
+        const [segs, dataFilas, liqs] = await Promise.all([
           cargarSegurosPeriodo(per.id),
           cargarFilasYEmisionesPeriodo(per.id),
+          cargarLiquidacionesPeriodo(per.id),
         ]);
         setSegurosMap(segs);
         setFilas(dataFilas.filas);
         setEmisiones(dataFilas.emisiones);
+        setLiquidaciones(liqs);
         setUltimaImportacion(dataFilas.ultimaImportacion);
         setSelectedIds(new Set());
       } catch (e: any) {
@@ -217,7 +233,7 @@ export function BoletasR08() {
     []
   );
 
-  // Mapa rápido de emisiones por boleta_fila_id
+  // Mapa rápido de emisiones y liquidaciones vigentes por boleta_fila_id
   const emisionesPorFila = useMemo(() => {
     const map = new Map<number, BoletaEmisionDbRow[]>();
     for (const em of emisiones) {
@@ -227,6 +243,16 @@ export function BoletasR08() {
     }
     return map;
   }, [emisiones]);
+
+  const liquidacionVigentePorFila = useMemo(() => {
+    const map = new Map<number, BoletaLiquidacionDbRow>();
+    for (const l of liquidaciones) {
+      if (l.es_vigente && l.estado === "APROBADA") {
+        map.set(l.boleta_fila_id, l);
+      }
+    }
+    return map;
+  }, [liquidaciones]);
 
   // Vinculaciones en vivo (incluyendo vinculaciones manuales autorizadas guardadas en decisiones_json)
   const vinculacionesMap = useMemo(() => {
@@ -276,6 +302,7 @@ export function BoletasR08() {
       setConceptosEmpresa(maestros.conceptosEmpresa);
       setFirmas(maestros.firmas);
       setFeriados(maestros.feriados);
+      setTasasPension(maestros.tasasPension);
       setCatalogoConceptos(maestros.catalogoConceptos);
       setCatalogoSuspensiones(maestros.catalogoSuspensiones);
       setSegurosMap(segs);
@@ -542,6 +569,11 @@ export function BoletasR08() {
           }
         : null,
       version: nuevaVersion,
+      esBaja: Boolean(
+        decsEfectivas.liquidacion_aprobada ||
+          decsEfectivas.cese_confirmado ||
+          decsEfectivas.fecha_cese_confirmada
+      ),
     });
 
     return emitirBoletaVersionada({
@@ -675,6 +707,11 @@ export function BoletasR08() {
           }
         : null,
       version: Math.max(1, filaDb.version_vigente || 1),
+      esBaja: Boolean(
+        decsEfectivas.liquidacion_aprobada ||
+          decsEfectivas.cese_confirmado ||
+          decsEfectivas.fecha_cese_confirmada
+      ),
     });
 
     setPreviewState({
@@ -748,6 +785,18 @@ export function BoletasR08() {
       setProcessingBatch(false);
       setBatchProgress(null);
     }
+  };
+
+  // Descargar 1 PDF de Liquidación aprobada directamente desde la tabla
+  const handleDescargarPdfLiquidacion = async (liq: BoletaLiquidacionDbRow) => {
+    if (!liq.snapshot_liquidacion) return;
+    const snap = liq.snapshot_liquidacion;
+    const [firmaImg, logoImg] = await Promise.all([
+      obtenerFirmaImagenCacheada(snap.firma.storage_path),
+      cargarLogoEmpresaComoDataUrl(snap.empresa.logo_url, snap.empresa.ruc),
+    ]);
+    const pdf = generarPdfLiquidacion(snap, firmaImg, logoImg);
+    pdf.save(snap.nombre_archivo_pdf);
   };
 
   // Descargar 1 PDF emitido directamente desde la tabla
@@ -860,6 +909,112 @@ export function BoletasR08() {
 
   const allFilteredSelected =
     filasFiltradas.length > 0 && filasFiltradas.every((f) => selectedIds.has(f.id));
+
+  // Snapshots para exportación TXT PDT PLAME (solo se calculan al abrir el modal)
+  const construirSnapshotParaPlame = useCallback(
+    (f: BoletaFilaDbRow): SnapshotBoletaR08 | null => {
+      if (f.estado === "GENERADO") {
+        const vig = (emisionesPorFila.get(f.id) || []).find((e) => e.es_vigente);
+        if (vig) return vig.snapshot_boleta;
+      }
+      const vinc = vinculacionesMap.get(f.fila_excel);
+      if (!vinc?.empresa || !vinc?.vinculo) return null;
+      const seg = segurosMap.get(vinc.empresa.id) || {
+        empresa_interna_id: vinc.empresa.id,
+        vida_ley_0803: 0,
+        sctr_pension_0805: 0,
+        sctr_salud_0810: 0,
+        confirmado: false,
+      };
+      const decs: DecisionesUsuarioFila = f.decisiones_json ?? {};
+      const calc = calcularFilaR08({
+        fila: f.datos_excel_compact,
+        variante: varianteActual,
+        periodo: { anio, mes },
+        vinculacion: vinc,
+        decisiones: decs,
+        parametros: parametrosActuales,
+        conceptosEmpresa,
+        segurosEmpresa: seg,
+      });
+      const firmaVig = resolverFirmaVigenteEmpresa(vinc.empresa.id, { anio, mes }, firmas);
+      return construirSnapshotBoletaR08({
+        periodo: { anio, mes },
+        empresa: vinc.empresa,
+        vinculo: vinc.vinculo,
+        calculo: calc,
+        seguros: seg,
+        rmv: parametrosActuales.rmv,
+        tasaEssalud: parametrosActuales.tasa_essalud,
+        firma: firmaVig
+          ? {
+              id: firmaVig.id,
+              storage_path: firmaVig.storage_path,
+              firmante_nombre: firmaVig.firmante_nombre,
+              firmante_cargo: firmaVig.firmante_cargo,
+            }
+          : null,
+        version: Math.max(1, f.version_vigente || 1),
+        esBaja: Boolean(
+          decs.liquidacion_aprobada ||
+            decs.cese_confirmado ||
+            decs.fecha_cese_confirmada
+        ),
+      });
+    },
+    [
+      emisionesPorFila,
+      vinculacionesMap,
+      segurosMap,
+      varianteActual,
+      anio,
+      mes,
+      parametrosActuales,
+      conceptosEmpresa,
+      firmas,
+    ]
+  );
+
+  const plameSnapshots = useMemo(() => {
+    if (!plameModalOpen) {
+      return {
+        emitidas: [] as SnapshotBoletaR08[],
+        listasYEmitidas: [] as SnapshotBoletaR08[],
+        seleccionadas: [] as SnapshotBoletaR08[],
+        pendientesExcluidas: 0,
+      };
+    }
+    const emitidas: SnapshotBoletaR08[] = [];
+    const listasYEmitidas: SnapshotBoletaR08[] = [];
+    const seleccionadas: SnapshotBoletaR08[] = [];
+    let pendientesExcluidas = 0;
+
+    for (const f of filasFiltradas) {
+      if (f.estado !== "GENERADO" && f.estado !== "LISTO") {
+        pendientesExcluidas++;
+        continue;
+      }
+      const snap = construirSnapshotParaPlame(f);
+      if (!snap) {
+        pendientesExcluidas++;
+        continue;
+      }
+      listasYEmitidas.push(snap);
+      if (f.estado === "GENERADO") {
+        emitidas.push(snap);
+      }
+      if (selectedIds.has(f.id)) {
+        seleccionadas.push(snap);
+      }
+    }
+
+    return {
+      emitidas,
+      listasYEmitidas,
+      seleccionadas,
+      pendientesExcluidas,
+    };
+  }, [plameModalOpen, filasFiltradas, selectedIds, construirSnapshotParaPlame]);
 
   const toggleSelectAllFiltered = () => {
     setSelectedIds((prev) => {
@@ -1139,6 +1294,7 @@ export function BoletasR08() {
           feriados={feriados}
           conceptosEmpresa={conceptosEmpresa}
           firmas={firmas}
+          tasasPension={tasasPension}
           canOperate={canOperate}
           canManageConfig={canManageConfig}
           usuarioId={user?.id}
@@ -1277,6 +1433,17 @@ export function BoletasR08() {
                   <Printer className="w-3.5 h-3.5" />
                   PDF Consolidado
                 </button>
+
+                <button
+                  type="button"
+                  disabled={processingBatch || filas.length === 0}
+                  onClick={() => setPlameModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white disabled:opacity-50"
+                  title="Generar archivos .jor, .snl y .rem para importar al PDT PLAME (SUNAT)"
+                >
+                  <FileCode2 className="w-3.5 h-3.5" />
+                  Exportar TXT PLAME
+                </button>
               </div>
             </div>
           </div>
@@ -1335,6 +1502,12 @@ export function BoletasR08() {
                       motivos.some((m: any) => m.categoria === "VINCULACION");
                     const vincActual = vinculacionesMap.get(f.fila_excel);
                     const esVinculoManual = Boolean(f.decisiones_json?.vinculo_laboral_id_manual);
+                    const liqVigente = liquidacionVigentePorFila.get(f.id) || null;
+                    const esPosibleOCese =
+                      f.estado === "CESE_LIQUIDACION" ||
+                      Boolean(tot.posible_cese_detectado) ||
+                      Boolean(liqVigente) ||
+                      Boolean(f.decisiones_json?.liquidacion_aprobada);
 
                     return (
                       <tr
@@ -1383,6 +1556,11 @@ export function BoletasR08() {
                             {f.version_vigente > 0 && (
                               <span className="px-1.5 py-0.2 rounded bg-blue-100 text-blue-700 font-sans font-semibold">
                                 v{f.version_vigente}
+                              </span>
+                            )}
+                            {liqVigente && (
+                              <span className="px-1.5 py-0.2 rounded bg-purple-100 text-purple-800 font-sans font-bold text-[10px]">
+                                LIQ. v{liqVigente.version}
                               </span>
                             )}
                           </div>
@@ -1462,6 +1640,31 @@ export function BoletasR08() {
                             >
                               {sinVinculoCritico ? "Vincular" : "Revisar"}
                             </button>
+                            {esPosibleOCese && !sinVinculoCritico && (
+                              <button
+                                type="button"
+                                title={
+                                  liqVigente
+                                    ? "Ver o recalcular liquidación"
+                                    : "Calcular Liquidación de Beneficios Sociales"
+                                }
+                                onClick={() => setLiqModalFila(f)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-purple-100 hover:bg-purple-200 text-purple-800"
+                              >
+                                <Calculator className="w-3 h-3" />
+                                Liq.
+                              </button>
+                            )}
+                            {liqVigente && (
+                              <button
+                                type="button"
+                                title="Descargar PDF Liquidación de Beneficios Sociales"
+                                onClick={() => handleDescargarPdfLiquidacion(liqVigente)}
+                                className="p-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               title="Vista previa PDF R08"
@@ -1542,6 +1745,10 @@ export function BoletasR08() {
           canOperate={canOperate}
           onSaveDecisiones={handleSaveDecisionesFila}
           onOpenPreview={(f, decs) => handleOpenPreview(f, decs)}
+          onOpenLiquidacion={(f) => {
+            setDrawerFila(null);
+            setLiqModalFila(f);
+          }}
           onReemitirVersion={async (f, motivo, decsActualizadas) => {
             if (!periodoRow) return;
             const res = await emitirUnaFila(f, motivo, decsActualizadas);
@@ -1556,6 +1763,58 @@ export function BoletasR08() {
           }}
         />
       )}
+
+      {/* Modal Liquidación de Beneficios Sociales */}
+      {liqModalFila &&
+        periodoRow &&
+        vinculacionesMap.get(liqModalFila.fila_excel)?.empresa &&
+        vinculacionesMap.get(liqModalFila.fila_excel)?.vinculo && (
+          <LiquidacionModal
+            open={Boolean(liqModalFila)}
+            onClose={() => setLiqModalFila(null)}
+            filaDb={liqModalFila}
+            periodo={{ anio, mes }}
+            periodoId={periodoRow.id}
+            empresa={vinculacionesMap.get(liqModalFila.fila_excel)!.empresa!}
+            vinculo={vinculacionesMap.get(liqModalFila.fila_excel)!.vinculo!}
+            tasasPension={tasasPension}
+            firmas={firmas}
+            liquidacionExistente={liquidacionVigentePorFila.get(liqModalFila.id) || null}
+            canOperate={canOperate}
+            usuarioId={user?.id}
+            onAprobada={async (liqRow, integracion) => {
+              const nuevasDecs: DecisionesUsuarioFila = {
+                ...(liqModalFila.decisiones_json || {}),
+                cese_confirmado: true,
+                fecha_cese_confirmada: integracion.fecha_cese,
+                liquidacion_aprobada: liqRow.integrada_en_r08 ? integracion : null,
+              };
+              await handleSaveDecisionesFila(
+                liqModalFila,
+                nuevasDecs,
+                `Liquidación v${liqRow.version} aprobada e integrada a R08 (S/ ${liqRow.resultado_json.total_a_pagar.toFixed(2)})`,
+                false
+              );
+              const updatedLiqs = await cargarLiquidacionesPeriodo(periodoRow.id);
+              setLiquidaciones(updatedLiqs);
+              setStatusMessage(
+                `Liquidación v${liqRow.version} aprobada (${liqRow.nombre_archivo_pdf}). Boleta R08 actualizada en situación BAJA.`
+              );
+            }}
+          />
+        )}
+
+      {/* Modal Exportación TXT PDT PLAME */}
+      <ExportarPlameModal
+        open={plameModalOpen}
+        onClose={() => setPlameModalOpen(false)}
+        anio={anio}
+        mes={mes}
+        snapshotsEmitidas={plameSnapshots.emitidas}
+        snapshotsListasYEmitidas={plameSnapshots.listasYEmitidas}
+        snapshotsSeleccionadas={plameSnapshots.seleccionadas}
+        totalPendientesExcluidas={plameSnapshots.pendientesExcluidas}
+      />
 
       {/* Modal Vista Previa PDF */}
       <PdfPreviewModal

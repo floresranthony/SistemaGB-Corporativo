@@ -13,10 +13,15 @@ import type {
   EmpresaMaestro,
   EstadoFilaBoleta,
   FilaExcelCompact,
+  InputsLiquidacion,
+  MesHistoricoVariable,
   ParametrosPeriodoConfig,
   PeriodoSeleccionado,
+  ResultadoLiquidacion,
   SegurosEmpresaPeriodo,
   SnapshotBoletaR08,
+  SnapshotLiquidacionPDF,
+  TasaPensionVigencia,
   VariantePlanilla,
   VinculoMaestro,
 } from "./types";
@@ -104,6 +109,31 @@ export interface BoletaEmisionDbRow {
   emitido_en: string;
 }
 
+export interface BoletaLiquidacionDbRow {
+  id: number;
+  periodo_id: number;
+  boleta_fila_id: number;
+  empresa_interna_id: number;
+  persona_id: number;
+  vinculo_laboral_id: number;
+  fecha_inicio: string;
+  fecha_cese: string;
+  regimen_tipo: "GENERAL" | "ESPECIAL";
+  motivo_cese: string | null;
+  estado: "BORRADOR" | "APROBADA" | "ANULADA";
+  version: number;
+  es_vigente: boolean;
+  integrada_en_r08: boolean;
+  inputs_json: InputsLiquidacion;
+  resultado_json: ResultadoLiquidacion;
+  snapshot_liquidacion: SnapshotLiquidacionPDF | null;
+  nombre_archivo_pdf: string | null;
+  firma_vigencia_id: number | null;
+  aprobado_por_id: number | null;
+  aprobado_en: string | null;
+  creado_en: string;
+}
+
 export async function obtenerOCrearPeriodo(
   anio: number,
   mes: number,
@@ -157,6 +187,7 @@ export async function cargarMaestrosBoletas(): Promise<{
   conceptosEmpresa: ConceptoEmpresaConfig[];
   firmas: FirmaVigenciaRow[];
   feriados: FeriadoRow[];
+  tasasPension: TasaPensionVigencia[];
   catalogoConceptos: Record<string, { nombre: string; seccion: any; afecto_essalud: boolean }>;
   catalogoSuspensiones: Record<string, { nombre: string; categoria: string }>;
 }> {
@@ -170,10 +201,11 @@ export async function cargarMaestrosBoletas(): Promise<{
     ferRes,
     catConcRes,
     catSuspRes,
+    tasasRes,
   ] = await Promise.all([
     supabase
       .from("empresas_internas")
-      .select("id, ruc, razon_social, aliases_planilla, activo")
+      .select("id, ruc, razon_social, aliases_planilla, logo_url, activo")
       .eq("activo", true)
       .order("razon_social"),
     supabase
@@ -187,6 +219,8 @@ export async function cargarMaestrosBoletas(): Promise<{
         estado,
         sueldo_basico,
         tipos_trabajador ( nombre ),
+        cargos ( nombre ),
+        regimenes_laborales ( id, nombre, dias_vacaciones ),
         personas!inner (
           id,
           tipo_documento_id,
@@ -226,6 +260,10 @@ export async function cargarMaestrosBoletas(): Promise<{
       .order("fecha"),
     supabase.from("boletas_conceptos_catalogo").select("*").eq("activo", true),
     supabase.from("catalogo_tipos_suspension").select("*").eq("activo", true),
+    supabase
+      .from("boletas_tasas_pension_vigencia")
+      .select("*")
+      .order("vigente_desde", { ascending: false }),
   ]);
 
   if (empRes.error) throw empRes.error;
@@ -253,12 +291,19 @@ export async function cargarMaestrosBoletas(): Promise<{
     const tt = Array.isArray(v.tipos_trabajador)
       ? v.tipos_trabajador[0]
       : v.tipos_trabajador;
+    const cg = Array.isArray(v.cargos) ? v.cargos[0] : v.cargos;
+    const rl = Array.isArray(v.regimenes_laborales)
+      ? v.regimenes_laborales[0]
+      : v.regimenes_laborales;
 
     return {
       id: v.id,
       persona_id: v.persona_id,
       empresa_interna_id: v.empresa_interna_id,
       tipo_trabajador_nombre: tt?.nombre || "OBRERO",
+      cargo_nombre: cg?.nombre || null,
+      regimen_laboral_nombre: rl?.nombre || "Régimen General",
+      dias_vacaciones_anual: Number(rl?.dias_vacaciones || 30),
       fecha_ingreso: v.fecha_ingreso,
       fecha_cese: v.fecha_cese,
       estado: v.estado || "Activo",
@@ -301,12 +346,30 @@ export async function cargarMaestrosBoletas(): Promise<{
     };
   }
 
+  const tasasPension: TasaPensionVigencia[] =
+    !tasasRes.error && tasasRes.data
+      ? tasasRes.data.map((t: any) => ({
+          id: t.id,
+          codigo_regimen: t.codigo_regimen,
+          nombre_mostrar: t.nombre_mostrar,
+          tipo: t.tipo,
+          tasa_aporte: Number(t.tasa_aporte),
+          tasa_comision: Number(t.tasa_comision),
+          tasa_prima: Number(t.tasa_prima),
+          tasa_total: Number(t.tasa_total),
+          vigente_desde: t.vigente_desde,
+          vigente_hasta: t.vigente_hasta,
+          observacion: t.observacion,
+        }))
+      : [];
+
   return {
     empresas: (empRes.data || []).map((e: any) => ({
       id: e.id,
       ruc: e.ruc,
       razon_social: e.razon_social,
       aliases_planilla: e.aliases_planilla || [],
+      logo_url: e.logo_url || null,
       activo: e.activo,
     })),
     vinculos,
@@ -317,6 +380,7 @@ export async function cargarMaestrosBoletas(): Promise<{
     conceptosEmpresa: (concEmpRes.data || []) as ConceptoEmpresaConfig[],
     firmas: (firmasRes.data || []) as FirmaVigenciaRow[],
     feriados: (ferRes.data || []) as FeriadoRow[],
+    tasasPension,
     catalogoConceptos,
     catalogoSuspensiones,
   };
@@ -918,4 +982,272 @@ export async function emitirBoletaVersionada(params: {
   });
 
   return emision as BoletaEmisionDbRow;
+}
+
+// ----------------------------------------------------------------------------
+// Servicios del Módulo de Liquidaciones y Tasas AFP/ONP
+// ----------------------------------------------------------------------------
+
+export async function guardarTasaPensionVigencia(params: {
+  codigoRegimen: string;
+  nombreMostrar: string;
+  tipo: "ONP" | "AFP" | "NINGUNO";
+  tasaAporte: number;
+  tasaComision: number;
+  tasaPrima: number;
+  vigenteDesde: string;
+  observacion?: string;
+  usuarioId?: number | null;
+}): Promise<void> {
+  const tasaTotal = Number(
+    (params.tasaAporte + params.tasaComision + params.tasaPrima).toFixed(5)
+  );
+  const { error } = await supabase.from("boletas_tasas_pension_vigencia").upsert(
+    {
+      codigo_regimen: params.codigoRegimen.trim().toUpperCase(),
+      nombre_mostrar: params.nombreMostrar.trim(),
+      tipo: params.tipo,
+      tasa_aporte: params.tasaAporte,
+      tasa_comision: params.tasaComision,
+      tasa_prima: params.tasaPrima,
+      tasa_total: tasaTotal,
+      vigente_desde: params.vigenteDesde,
+      observacion: params.observacion || null,
+      creado_por_id: params.usuarioId ?? null,
+    },
+    { onConflict: "codigo_regimen,vigente_desde" }
+  );
+  if (error) throw error;
+}
+
+export async function cargarLiquidacionesPeriodo(
+  periodoId: number
+): Promise<BoletaLiquidacionDbRow[]> {
+  const { data, error } = await supabase
+    .from("boletas_liquidaciones")
+    .select("*")
+    .eq("periodo_id", periodoId)
+    .order("version", { ascending: false });
+  if (error) {
+    // Si la migración aún no se aplicó, no romper la pantalla principal R08
+    return [];
+  }
+  return (data || []) as BoletaLiquidacionDbRow[];
+}
+
+export async function cargarHistorialParaLiquidacion(params: {
+  vinculoId: number;
+  fechaInicio: string;
+  fechaCese: string;
+  anioCese: number;
+  mesCese: number;
+  diasVacacionesAnual: number;
+}): Promise<{
+  mesesVariables: MesHistoricoVariable[];
+  faltasTotalVinculo: number;
+  diasVacacionesAniosAnteriores: number;
+}> {
+  // Construir los últimos 6 meses calendario hasta el mes de cese (inclusive)
+  const slots: Array<{ anio: number; mes: number; etiqueta: string }> = [];
+  for (let offset = 5; offset >= 0; offset--) {
+    const dt = new Date(params.anioCese, params.mesCese - 1 - offset, 1);
+    const y = dt.getFullYear();
+    const m = dt.getMonth() + 1;
+    slots.push({
+      anio: y,
+      mes: m,
+      etiqueta: `${y}-${String(m).padStart(2, "0")}`,
+    });
+  }
+
+  const [filasHistRes, vacHistRes] = await Promise.all([
+    supabase
+      .from("boletas_filas")
+      .select("periodo_id, datos_excel_compact, boletas_periodos(anio, mes)")
+      .eq("vinculo_laboral_id", params.vinculoId),
+    supabase
+      .from("vacaciones_historico")
+      .select("dias_calendario, fecha_inicio, fecha_fin")
+      .eq("vinculo_laboral_id", params.vinculoId),
+  ]);
+
+  const mapPlanillaPorMes = new Map<
+    string,
+    { he: number; noct: number; faltas: number }
+  >();
+  let faltasTotal = 0;
+
+  for (const row of filasHistRes.data || []) {
+    const per: any = Array.isArray((row as any).boletas_periodos)
+      ? (row as any).boletas_periodos[0]
+      : (row as any).boletas_periodos;
+    if (!per) continue;
+    const key = `${per.anio}-${String(per.mes).padStart(2, "0")}`;
+    const raw: any = (row as any).datos_excel_compact || {};
+    const he = Number(raw.AB_he_25 || 0) + Number(raw.AC_he_35 || 0);
+    const noct = Number(raw.Z_nocturno || 0);
+    const fMes =
+      (Number.isFinite(Number(raw.T_fi)) ? Number(raw.T_fi) : 0) +
+      (Number.isFinite(Number(raw.R_lic_sin_goce)) ? Number(raw.R_lic_sin_goce) : 0) +
+      (Number.isFinite(Number(raw.U_sancion)) ? Number(raw.U_sancion) : 0);
+
+    mapPlanillaPorMes.set(key, {
+      he: Number(he.toFixed(2)),
+      noct: Number(noct.toFixed(2)),
+      faltas: fMes,
+    });
+
+    // Acumular faltas dentro del rango del vínculo
+    const iniPref = (params.fechaInicio || "").slice(0, 7);
+    const finPref = (params.fechaCese || "").slice(0, 7);
+    if ((!iniPref || key >= iniPref) && (!finPref || key <= finPref)) {
+      faltasTotal += fMes;
+    }
+  }
+
+  const mesesVariables: MesHistoricoVariable[] = slots.map((s) => {
+    const hit = mapPlanillaPorMes.get(s.etiqueta);
+    return {
+      anio: s.anio,
+      mes: s.mes,
+      etiqueta: s.etiqueta,
+      horas_extras: hit?.he ?? 0,
+      nocturnidad: hit?.noct ?? 0,
+      faltas_dias: hit?.faltas ?? 0,
+      origen: hit ? "PLANILLA" : "MANUAL",
+    };
+  });
+
+  // Calcular saldo de días de vacaciones pendientes de años cumplidos anteriores (desde vacaciones_historico)
+  let diasVacacionesAniosAnteriores = 0;
+  if (params.fechaInicio && params.fechaCese && params.fechaCese >= params.fechaInicio) {
+    const ini = new Date(`${params.fechaInicio}T00:00:00`);
+    const fin = new Date(`${params.fechaCese}T00:00:00`);
+    let aniosCumplidos = fin.getFullYear() - ini.getFullYear();
+    const anivEnAnioFin = new Date(fin.getFullYear(), ini.getMonth(), ini.getDate());
+    if (fin < anivEnAnioFin) aniosCumplidos--;
+    aniosCumplidos = Math.max(0, aniosCumplidos);
+
+    const ganadosAniosAnteriores = aniosCumplidos * (params.diasVacacionesAnual || 30);
+    const gozados = (vacHistRes.data || []).reduce(
+      (acc: number, v: any) => acc + Number(v.dias_calendario || 0),
+      0
+    );
+    diasVacacionesAniosAnteriores = Math.max(0, ganadosAniosAnteriores - gozados);
+  }
+
+  return {
+    mesesVariables,
+    faltasTotalVinculo: faltasTotal,
+    diasVacacionesAniosAnteriores,
+  };
+}
+
+export async function aprobarLiquidacionVersionada(params: {
+  periodoId: number;
+  boletaFilaId: number;
+  empresaId: number;
+  personaId: number;
+  vinculoId: number;
+  nuevaVersion: number;
+  inputs: InputsLiquidacion;
+  resultado: ResultadoLiquidacion;
+  snapshot: SnapshotLiquidacionPDF;
+  firmaVigenciaId: number | null;
+  usuarioId?: number | null;
+}): Promise<BoletaLiquidacionDbRow> {
+  if (params.nuevaVersion > 1) {
+    const { error: updErr } = await supabase
+      .from("boletas_liquidaciones")
+      .update({ es_vigente: false, actualizado_en: new Date().toISOString() })
+      .eq("boleta_fila_id", params.boletaFilaId)
+      .eq("es_vigente", true);
+    if (updErr) throw updErr;
+  }
+
+  const { data, error } = await supabase
+    .from("boletas_liquidaciones")
+    .insert({
+      periodo_id: params.periodoId,
+      boleta_fila_id: params.boletaFilaId,
+      empresa_interna_id: params.empresaId,
+      persona_id: params.personaId,
+      vinculo_laboral_id: params.vinculoId,
+      fecha_inicio: params.inputs.fecha_inicio,
+      fecha_cese: params.inputs.fecha_cese,
+      regimen_tipo: params.inputs.regimen_tipo,
+      motivo_cese: params.inputs.motivo_cese || null,
+      estado: "APROBADA",
+      version: params.nuevaVersion,
+      es_vigente: true,
+      integrada_en_r08: params.inputs.integrar_en_r08,
+      inputs_json: params.inputs,
+      resultado_json: params.resultado,
+      snapshot_liquidacion: params.snapshot,
+      nombre_archivo_pdf: params.snapshot.nombre_archivo_pdf,
+      firma_vigencia_id: params.firmaVigenciaId,
+      aprobado_por_id: params.usuarioId ?? null,
+      aprobado_en: new Date().toISOString(),
+      creado_por_id: params.usuarioId ?? null,
+    })
+    .select("*")
+    .single();
+  if (error) throw error;
+
+  await supabase.from("boletas_auditoria").insert({
+    periodo_id: params.periodoId,
+    boleta_fila_id: params.boletaFilaId,
+    accion: "APROBAR_LIQUIDACION",
+    version: params.nuevaVersion,
+    motivo: `Liquidación v${params.nuevaVersion} aprobada (Total: S/ ${params.resultado.total_a_pagar.toFixed(2)})`,
+    valor_nuevo: {
+      liquidacion_id: data.id,
+      total_a_pagar: params.resultado.total_a_pagar,
+      integrada_en_r08: params.inputs.integrar_en_r08,
+    },
+    usuario_id: params.usuarioId ?? null,
+  });
+
+  return data as BoletaLiquidacionDbRow;
+}
+
+export async function cargarLogoEmpresaComoDataUrl(
+  logoUrl: string | null | undefined,
+  ruc: string
+): Promise<FirmaImagenCargada | null> {
+  const fallbacks: Record<string, string> = {
+    "20545781485": "uploads/logos/logo.png",
+    "20545781728": "uploads/logos/logobax.jpeg",
+    "20545817935": "uploads/logos/logo_office.jpg",
+  };
+  const rawPath = (logoUrl || fallbacks[ruc] || "").replace(/^\/+/, "");
+  if (!rawPath) return null;
+
+  try {
+    const resp = await fetch(rawPath);
+    if (!resp.ok) return null;
+    const blob = await resp.blob();
+    const dataUrl: string = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error("No se pudo leer el logo"));
+      reader.readAsDataURL(blob);
+    });
+    const mime = (blob.type || "").toLowerCase();
+    const format: "PNG" | "JPEG" | "WEBP" =
+      mime.includes("jpeg") || mime.includes("jpg")
+        ? "JPEG"
+        : mime.includes("webp")
+          ? "WEBP"
+          : "PNG";
+    const dims = await new Promise<{ w?: number; h?: number }>((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight });
+      img.onerror = () => resolve({});
+      img.src = dataUrl;
+    });
+    return { dataUrl, format, widthPx: dims.w, heightPx: dims.h };
+  } catch {
+    return null;
+  }
 }

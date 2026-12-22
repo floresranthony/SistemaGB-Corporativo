@@ -18,6 +18,7 @@ import {
   guardarFeriado,
   guardarParametroVigencia,
   guardarSegurosEmpresa,
+  guardarTasaPensionVigencia,
   obtenerSegurosMesAnterior,
   resolverFirmaVigenteEmpresa,
   subirFirmaEmpresaPrivada,
@@ -33,6 +34,7 @@ import type {
   EmpresaMaestro,
   ParametrosPeriodoConfig,
   SegurosEmpresaPeriodo,
+  TasaPensionVigencia,
 } from "../../utils/boletas/types";
 
 interface Props {
@@ -49,6 +51,7 @@ interface Props {
   feriados: FeriadoRow[];
   conceptosEmpresa: ConceptoEmpresaConfig[];
   firmas: FirmaVigenciaRow[];
+  tasasPension: TasaPensionVigencia[];
   canOperate: boolean;
   canManageConfig: boolean;
   usuarioId?: number | null;
@@ -75,6 +78,7 @@ export function ConfiguracionMensualPanel({
   feriados,
   conceptosEmpresa,
   firmas,
+  tasasPension,
   canOperate,
   canManageConfig,
   usuarioId,
@@ -122,6 +126,17 @@ export function ConfiguracionMensualPanel({
     codigo: string;
     nombre: string;
     afecto: boolean;
+  } | null>(null);
+
+  // Tasas AFP/ONP por vigencia
+  const [editingTasa, setEditingTasa] = useState<{
+    codigoRegimen: string;
+    nombreMostrar: string;
+    tipo: "ONP" | "AFP" | "NINGUNO";
+    aportePct: string;
+    comisionPct: string;
+    primaPct: string;
+    vigenteDesde: string;
   } | null>(null);
 
   useEffect(() => {
@@ -356,6 +371,44 @@ export function ConfiguracionMensualPanel({
       setError(err.message || "Error confirmando concepto.");
     }
   };
+
+  const handleGuardarTasaPension = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTasa) return;
+    setError(null);
+    try {
+      await guardarTasaPensionVigencia({
+        codigoRegimen: editingTasa.codigoRegimen,
+        nombreMostrar: editingTasa.nombreMostrar,
+        tipo: editingTasa.tipo,
+        tasaAporte: Number(editingTasa.aportePct || 0) / 100,
+        tasaComision: Number(editingTasa.comisionPct || 0) / 100,
+        tasaPrima: Number(editingTasa.primaPct || 0) / 100,
+        vigenteDesde: editingTasa.vigenteDesde,
+        usuarioId,
+      });
+      setEditingTasa(null);
+      await onRefreshAll();
+      setFeedback(`Tasa ${editingTasa.codigoRegimen} actualizada con vigencia desde ${editingTasa.vigenteDesde}.`);
+    } catch (err: any) {
+      setError(err.message || "Error guardando tasa pensionaria.");
+    }
+  };
+
+  // Tasas vigentes más recientes por código para el periodo actual
+  const tasasVigentesPeriodo = React.useMemo(() => {
+    const finMes = `${periodoRow.anio}-${String(periodoRow.mes).padStart(2, "0")}-31`;
+    const map = new Map<string, TasaPensionVigencia>();
+    for (const t of tasasPension) {
+      if (t.vigente_desde <= finMes && (!t.vigente_hasta || t.vigente_hasta >= finMes)) {
+        const prev = map.get(t.codigo_regimen);
+        if (!prev || t.vigente_desde > prev.vigente_desde) {
+          map.set(t.codigo_regimen, t);
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.codigo_regimen.localeCompare(b.codigo_regimen));
+  }, [tasasPension, periodoRow.anio, periodoRow.mes]);
 
   const prefijoMes = `${periodoRow.anio}-${String(periodoRow.mes).padStart(2, "0")}`;
   const feriadosDelMes = feriados.filter((f) => f.fecha.startsWith(prefijoMes));
@@ -945,6 +998,152 @@ export function ConfiguracionMensualPanel({
               <Upload className="w-3.5 h-3.5" />
               {uploadingFirma ? "Subiendo..." : "Guardar firma"}
             </button>
+          </form>
+        )}
+      </div>
+
+      {/* 6. Tasas de AFP y ONP por vigencia mensual (para Liquidaciones y Vacaciones Truncas) */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">
+              6. Tasas de AFP y ONP Vigentes (para Liquidaciones / Vacaciones Truncas)
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Usadas para calcular el descuento de ley en Vacaciones Truncas (0114) e integrarlo en la Boleta R08 (0601/0606/0608/0607). Editar con nueva vigencia no afecta meses cerrados.
+            </p>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 uppercase text-slate-500 border-b border-slate-200">
+              <tr>
+                <th className="px-4 py-2.5 text-left">Código</th>
+                <th className="px-4 py-2.5 text-left">Régimen / AFP</th>
+                <th className="px-4 py-2.5 text-right">Aporte %</th>
+                <th className="px-4 py-2.5 text-right">Comisión %</th>
+                <th className="px-4 py-2.5 text-right">Prima Seguro %</th>
+                <th className="px-4 py-2.5 text-right">Total %</th>
+                <th className="px-4 py-2.5 text-center">Vigente desde</th>
+                {canManageConfig && <th className="px-4 py-2.5 text-right">Acción</th>}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {tasasVigentesPeriodo.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-4 text-center text-slate-400">
+                    Ejecute la migración SQL de liquidaciones para cargar las tasas AFP/ONP iniciales.
+                  </td>
+                </tr>
+              ) : (
+                tasasVigentesPeriodo.map((t) => (
+                  <tr key={`${t.codigo_regimen}-${t.vigente_desde}`}>
+                    <td className="px-4 py-2 font-mono font-bold text-slate-900">{t.codigo_regimen}</td>
+                    <td className="px-4 py-2 text-slate-700">{t.nombre_mostrar}</td>
+                    <td className="px-4 py-2 text-right font-mono">{(t.tasa_aporte * 100).toFixed(2)}%</td>
+                    <td className="px-4 py-2 text-right font-mono">{(t.tasa_comision * 100).toFixed(2)}%</td>
+                    <td className="px-4 py-2 text-right font-mono">{(t.tasa_prima * 100).toFixed(2)}%</td>
+                    <td className="px-4 py-2 text-right font-mono font-bold text-blue-700">
+                      {(t.tasa_total * 100).toFixed(2)}%
+                    </td>
+                    <td className="px-4 py-2 text-center font-mono text-slate-500">{t.vigente_desde}</td>
+                    {canManageConfig && (
+                      <td className="px-4 py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingTasa({
+                              codigoRegimen: t.codigo_regimen,
+                              nombreMostrar: t.nombre_mostrar,
+                              tipo: t.tipo,
+                              aportePct: (t.tasa_aporte * 100).toFixed(2),
+                              comisionPct: (t.tasa_comision * 100).toFixed(2),
+                              primaPct: (t.tasa_prima * 100).toFixed(2),
+                              vigenteDesde: `${periodoRow.anio}-${String(periodoRow.mes).padStart(2, "0")}-01`,
+                            })
+                          }
+                          className="text-blue-600 hover:underline font-semibold"
+                        >
+                          Actualizar
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {editingTasa && (
+          <form
+            onSubmit={handleGuardarTasaPension}
+            className="p-4 bg-blue-50/60 border-t border-blue-200 flex flex-wrap items-end gap-3"
+          >
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 uppercase">Código</label>
+              <input
+                type="text"
+                readOnly
+                value={editingTasa.codigoRegimen}
+                className="w-20 px-2.5 py-1.5 border border-slate-200 rounded-lg text-xs font-mono bg-slate-100"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 uppercase">Aporte (%)</label>
+              <input
+                type="number"
+                step="0.01"
+                value={editingTasa.aportePct}
+                onChange={(e) => setEditingTasa({ ...editingTasa, aportePct: e.target.value })}
+                className="w-24 px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 uppercase">Comisión (%)</label>
+              <input
+                type="number"
+                step="0.01"
+                value={editingTasa.comisionPct}
+                onChange={(e) => setEditingTasa({ ...editingTasa, comisionPct: e.target.value })}
+                className="w-24 px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 uppercase">Prima (%)</label>
+              <input
+                type="number"
+                step="0.01"
+                value={editingTasa.primaPct}
+                onChange={(e) => setEditingTasa({ ...editingTasa, primaPct: e.target.value })}
+                className="w-24 px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono bg-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 uppercase">Vigente desde</label>
+              <input
+                type="date"
+                value={editingTasa.vigenteDesde}
+                onChange={(e) => setEditingTasa({ ...editingTasa, vigenteDesde: e.target.value })}
+                className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs bg-white"
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingTasa(null)}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white border border-slate-300 text-slate-700"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 text-white hover:bg-blue-700"
+              >
+                Guardar vigencia
+              </button>
+            </div>
           </form>
         )}
       </div>

@@ -193,11 +193,16 @@ export function calcularFilaR08(ctx: ContextoCalculoFila): ResultadoCalculoFila 
   }
 
   // --------------------------------------------------------------------------
-  // 1. Detección de cese
+  // 1. Detección de cese y liquidación integrada
   // --------------------------------------------------------------------------
+  const liqIntegrada = decisiones.liquidacion_aprobada || null;
   const ceseInfo = detectarPosibleCese(fila, vinculacion.vinculo, periodo);
-  const esCeseConfirmado = decisiones.cese_confirmado === true;
-  if (ceseInfo.detectado && decisiones.cese_confirmado === undefined) {
+  const esCeseConfirmadoSinLiq = decisiones.cese_confirmado === true && !liqIntegrada;
+  if (
+    ceseInfo.detectado &&
+    decisiones.cese_confirmado === undefined &&
+    !liqIntegrada
+  ) {
     motivos.push({
       codigo: "CESE_POR_CONFIRMAR",
       categoria: "CESE",
@@ -854,6 +859,38 @@ export function calcularFilaR08(ctx: ContextoCalculoFila): ResultadoCalculoFila 
     columna: variante === "NUEVA_ASISTENCIA_PERFECTA" ? "AU" : "AT",
   });
 
+  // Conceptos de Liquidación de Beneficios Sociales integrados automáticamente
+  if (liqIntegrada && liqIntegrada.aplica_beneficios) {
+    agregarConcepto({
+      codigo: "0114",
+      seccion: "INGRESO",
+      valor: d(liqIntegrada.vacaciones_truncas_0114),
+      columna: "LIQ",
+      afectoEssaludOverride: true,
+    });
+    agregarConcepto({
+      codigo: "0313",
+      seccion: "INGRESO",
+      valor: d(liqIntegrada.bonif_extraord_0313),
+      columna: "LIQ",
+      afectoEssaludOverride: false,
+    });
+    agregarConcepto({
+      codigo: "0407",
+      seccion: "INGRESO",
+      valor: d(liqIntegrada.grati_proporcional_0407),
+      columna: "LIQ",
+      afectoEssaludOverride: false,
+    });
+    agregarConcepto({
+      codigo: "0904",
+      seccion: "INGRESO",
+      valor: d(liqIntegrada.cts_trunca_0904),
+      columna: "LIQ",
+      afectoEssaludOverride: false,
+    });
+  }
+
   // --------------------------------------------------------------------------
   // 5. Descuentos y Aportes del Trabajador
   // --------------------------------------------------------------------------
@@ -906,11 +943,19 @@ export function calcularFilaR08(ctx: ContextoCalculoFila): ResultadoCalculoFila 
     columna: colJudicial,
   });
 
-  // Aportes del trabajador: ONP / AFP / 5ta
-  const onpVal = d(fila.AK_onp).plus(d(decisiones.vacaciones_ajuste_onp));
-  const comAfpVal = d(fila.AM_comision_afp).plus(d(decisiones.vacaciones_ajuste_afp_com));
-  const primaAfpVal = d(fila.AN_prima_afp).plus(d(decisiones.vacaciones_ajuste_afp_prima));
-  const aporteAfpVal = d(fila.AO_aporte_afp).plus(d(decisiones.vacaciones_ajuste_afp_aporte));
+  // Aportes del trabajador: ONP / AFP / 5ta (sumando aportes de liquidación 0114 si existen)
+  const onpVal = d(fila.AK_onp)
+    .plus(d(decisiones.vacaciones_ajuste_onp))
+    .plus(d(liqIntegrada?.onp_vacaciones_0607));
+  const comAfpVal = d(fila.AM_comision_afp)
+    .plus(d(decisiones.vacaciones_ajuste_afp_com))
+    .plus(d(liqIntegrada?.afp_comision_vacaciones_0601));
+  const primaAfpVal = d(fila.AN_prima_afp)
+    .plus(d(decisiones.vacaciones_ajuste_afp_prima))
+    .plus(d(liqIntegrada?.afp_prima_vacaciones_0606));
+  const aporteAfpVal = d(fila.AO_aporte_afp)
+    .plus(d(decisiones.vacaciones_ajuste_afp_aporte))
+    .plus(d(liqIntegrada?.afp_aporte_vacaciones_0608));
   const quintaVal = d(fila.AP_quinta).plus(d(decisiones.vacaciones_ajuste_quinta));
 
   const tieneOnp = onpVal.gt(0);
@@ -1030,7 +1075,10 @@ export function calcularFilaR08(ctx: ContextoCalculoFila): ResultadoCalculoFila 
   const fechaIngresoEfectiva =
     vinculacion.vinculo?.fecha_ingreso || fila.fecha_ingreso_raw || null;
   const fechaCeseEfectiva =
-    decisiones.fecha_cese_confirmada || vinculacion.vinculo?.fecha_cese || null;
+    liqIntegrada?.fecha_cese ||
+    decisiones.fecha_cese_confirmada ||
+    vinculacion.vinculo?.fecha_cese ||
+    null;
 
   let diaInicio = 1;
   if (fechaIngresoEfectiva && fechaIngresoEfectiva > inicioMesIso) {
@@ -1447,7 +1495,15 @@ export function calcularFilaR08(ctx: ContextoCalculoFila): ResultadoCalculoFila 
       montoSubsidioTotal.gt(0) &&
       diferenciaNeto.minus(montoSubsidioTotal).abs().lte(0.05);
 
-    if (diferenciaPorVacaciones) {
+    const diferenciaPorLiquidacion =
+      liqIntegrada !== null &&
+      diferenciaNeto.minus(d(liqIntegrada.neto_liquidacion)).abs().lte(0.05);
+
+    if (diferenciaPorLiquidacion) {
+      advertencias.push(
+        `Boleta de baja con Liquidación v${liqIntegrada.version} integrada (Neto liquidación: S/ ${liqIntegrada.neto_liquidacion.toFixed(2)} + Neto planilla: S/ ${netoExcel.toFixed(2)} = S/ ${netoBoleta.toFixed(2)}).`
+      );
+    } else if (diferenciaPorVacaciones) {
       advertencias.push(
         `Conciliación explicada por vacaciones pagadas aparte (0118 = S/ ${montoVac.toFixed(2)}): Neto boleta S/ ${netoBoleta.toFixed(2)} vs Neto planilla S/ ${netoExcel.toFixed(2)}.`
       );
@@ -1499,7 +1555,7 @@ export function calcularFilaR08(ctx: ContextoCalculoFila): ResultadoCalculoFila 
   // --------------------------------------------------------------------------
   const tieneBloqueantes = motivos.some((m) => m.bloqueante);
   let estado: EstadoFilaBoleta;
-  if (esCeseConfirmado) {
+  if (esCeseConfirmadoSinLiq) {
     estado = "CESE_LIQUIDACION";
   } else if (tieneBloqueantes) {
     estado = "PENDIENTE";

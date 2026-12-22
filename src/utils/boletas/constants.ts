@@ -63,6 +63,11 @@ export const DEFAULT_CATALOGO_CONCEPTOS: Record<
     seccion: "INGRESO",
     afecto_essalud: true,
   },
+  "0114": {
+    nombre: "VACACIONES TRUNCAS",
+    seccion: "INGRESO",
+    afecto_essalud: true,
+  },
   "0118": {
     nombre: "REMUNERACIÓN VACACIONAL",
     seccion: "INGRESO",
@@ -77,6 +82,21 @@ export const DEFAULT_CATALOGO_CONCEPTOS: Record<
     nombre: "ASIGNACIÓN FAMILIAR",
     seccion: "INGRESO",
     afecto_essalud: true,
+  },
+  "0313": {
+    nombre: "BONIF. EXTRAORD. PROPORC. LEY 29351 y 30334",
+    seccion: "INGRESO",
+    afecto_essalud: false,
+  },
+  "0407": {
+    nombre: "GRATIFIC. PROPORCIONAL - LEY 29351 Y 30334",
+    seccion: "INGRESO",
+    afecto_essalud: false,
+  },
+  "0904": {
+    nombre: "COMPENSACIÓN TIEMPO DE SERVICIOS",
+    seccion: "INGRESO",
+    afecto_essalud: false,
   },
   "0909": {
     nombre: "MOV SUPEDIT A ASIST CUBRE TRASLADO",

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import {
   AlertOctagon,
   AlertTriangle,
+  Calculator,
   CheckCircle2,
   Eye,
   FileWarning,
@@ -64,6 +65,7 @@ interface Props {
     guardarJornadaConVigencia: boolean
   ) => Promise<void>;
   onOpenPreview: (filaDb: BoletaFilaDbRow, decisionesPreview: DecisionesUsuarioFila) => void;
+  onOpenLiquidacion?: (filaDb: BoletaFilaDbRow) => void;
   onReemitirVersion?: (
     filaDb: BoletaFilaDbRow,
     motivo: string,
@@ -88,6 +90,7 @@ export function RevisionFilaDrawer({
   canOperate,
   onSaveDecisiones,
   onOpenPreview,
+  onOpenLiquidacion,
   onReemitirVersion,
 }: Props) {
   const [decisiones, setDecisiones] = useState<DecisionesUsuarioFila>(
@@ -1291,6 +1294,23 @@ export function RevisionFilaDrawer({
                     Confirmar cese (Pendiente de liquidación)
                   </label>
                 </div>
+                {vinculacionViva.vinculo && onOpenLiquidacion && (
+                  <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-600">
+                      {decisiones.liquidacion_aprobada
+                        ? `✓ Liquidación v${decisiones.liquidacion_aprobada.version} integrada (S/ ${decisiones.liquidacion_aprobada.neto_liquidacion.toFixed(2)})`
+                        : "Calcule la liquidación para emitir su PDF y su Boleta R08 en BAJA."}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenLiquidacion(filaDb)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-purple-600 hover:bg-purple-700 text-white shrink-0"
+                    >
+                      <Calculator className="w-3 h-3" />
+                      {decisiones.liquidacion_aprobada ? "Ver / Recalcular Liq." : "Calcular Liquidación"}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
